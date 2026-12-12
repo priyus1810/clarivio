@@ -18,11 +18,28 @@ __pycache__/
 
 # Local AI engine state/logs generated during standalone testing
 ai_engine/.local_data/
+
+# Node.js / Vite Frontend & Logs
+logs
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+node_modules
+dist
+dist-ssr
+*.local
 
 # OS and IDE files
 .DS_Store
 Thumbs.db
-.vscode/
+.vscode/*
+!.vscode/extensions.json
 .idea/
-
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
