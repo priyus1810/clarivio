@@ -1,0 +1,204 @@
+"""FastAPI HTTP JSON bridge for all six CLARIVIO website pages and AI workflows."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import ValidationError
+
+from ai_engine.model import (
+    ModelNotAvailableError,
+    OllamaConnectionError,
+    OllamaTimeoutError,
+    StructuredOutputError,
+)
+from ai_engine.orchestrator import ClarivioOrchestrator
+from ai_engine.schemas import (
+    AnalyzeProjectRequest,
+    DeliverableItem,
+    DeliverableStatusUpdateRequest,
+    DesignConceptActionRequest,
+    DesignConceptActionResponse,
+    DesignConceptExportResponse,
+    DesignConceptPreviewResponse,
+    ProjectAnalysisOutput,
+    ProjectBriefReport,
+    ProjectHistoryResponse,
+    ShowMoreDesignsRequest,
+    ShowMoreDesignsResponse,
+)
+
+
+def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
+    """Create a FastAPI application wired to a ClarivioOrchestrator instance."""
+    engine = orchestrator or ClarivioOrchestrator()
+    app = FastAPI(
+        title="CLARIVIO AI Engine API",
+        version="2.0.0",
+        description=(
+            "Dynamic agentic AI microservice powering all 6 CLARIVIO pages "
+            "(Ollama Qwen 3.5 4B + separate image generation + persistent history)."
+        ),
+    )
+
+    @app.get("/", include_in_schema=False)
+    def root() -> RedirectResponse:
+        """Redirect root URL directly to interactive Swagger API docs."""
+        return RedirectResponse(url="/docs")
+
+    @app.get("/health")
+    def health() -> dict[str, object]:
+        """Check AI service, Ollama connectivity, Qwen model, and image provider."""
+        try:
+            details = engine.health_check(require_model=True)
+            return {"status": "ok", **details}
+        except (OllamaConnectionError, ModelNotAvailableError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/analyze", response_model=ProjectAnalysisOutput)
+    def analyze_project(request: AnalyzeProjectRequest) -> ProjectAnalysisOutput:
+        """Analyze an initial or follow-up client message across all pages."""
+        try:
+            return engine.analyze_project(request)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OllamaTimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except (OllamaConnectionError, ModelNotAvailableError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except StructuredOutputError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/projects/{project_id}", response_model=ProjectAnalysisOutput)
+    def get_project_analysis(project_id: str) -> ProjectAnalysisOutput:
+        """Retrieve the latest stored analysis report for a project."""
+        analysis = engine.get_project_analysis(project_id)
+        if analysis is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No analysis found for project '{project_id}'.",
+            )
+        return analysis
+
+    @app.get("/projects/{project_id}/brief", response_model=ProjectBriefReport)
+    def get_project_brief(
+        project_id: str,
+        version: int | None = Query(default=None, ge=1),
+    ) -> ProjectBriefReport:
+        """Retrieve consolidated Project Brief report for Page 5."""
+        brief = engine.get_project_brief(project_id, version=version)
+        if brief is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No project brief found for project '{project_id}'.",
+            )
+        return brief
+
+    @app.get("/projects/{project_id}/history", response_model=ProjectHistoryResponse)
+    def get_project_history(project_id: str) -> ProjectHistoryResponse:
+        """Retrieve conversation history and all archived report versions for Page 6."""
+        history = engine.get_project_history(project_id)
+        if history is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No history found for project '{project_id}'.",
+            )
+        return history
+
+    @app.get(
+        "/projects/{project_id}/reports/{version}",
+        response_model=ProjectAnalysisOutput,
+    )
+    def get_project_report_version(
+        project_id: str, version: int
+    ) -> ProjectAnalysisOutput:
+        """Retrieve a specific historical report version (v1, v2, ...) for Page 6."""
+        report = engine.get_project_report_version(project_id, version)
+        if report is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Report version {version} not found for project '{project_id}'.",
+            )
+        return report
+
+    @app.post("/design-concepts/more", response_model=ShowMoreDesignsResponse)
+    def show_more_designs(request: ShowMoreDesignsRequest) -> ShowMoreDesignsResponse:
+        """Generate 5 additional unique visual concepts with real preview images."""
+        try:
+            return engine.show_more_designs(request)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OllamaTimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except (OllamaConnectionError, ModelNotAvailableError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except StructuredOutputError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/design-concepts/action", response_model=DesignConceptActionResponse)
+    def design_concept_action(
+        request: DesignConceptActionRequest,
+    ) -> DesignConceptActionResponse:
+        """Save, unsave, copy, edit, or reset edits on a visual design concept."""
+        try:
+            return engine.handle_design_concept_action(request)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(
+        "/projects/{project_id}/designs/{concept_id}/preview",
+        response_model=DesignConceptPreviewResponse,
+    )
+    def preview_design_concept(
+        project_id: str, concept_id: str
+    ) -> DesignConceptPreviewResponse:
+        """Return concept preview metadata, AI original, and separate user edits."""
+        try:
+            return engine.get_design_preview(project_id, concept_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/projects/{project_id}/designs/{concept_id}/image")
+    def get_design_concept_image(project_id: str, concept_id: str) -> FileResponse:
+        """Serve the generated preview image file for a design concept."""
+        try:
+            image_path, mime_type = engine.get_design_image_file(project_id, concept_id)
+            return FileResponse(path=str(image_path), media_type=mime_type)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get(
+        "/projects/{project_id}/designs/{concept_id}/export",
+        response_model=DesignConceptExportResponse,
+    )
+    def export_design_concept_route(
+        project_id: str, concept_id: str
+    ) -> DesignConceptExportResponse:
+        """Export a concept's CSS variables, JSON tokens, Markdown spec, and image info."""
+        try:
+            return engine.export_design_concept(project_id, concept_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/deliverables/status", response_model=DeliverableItem)
+    def update_deliverable_status(
+        request: DeliverableStatusUpdateRequest,
+    ) -> DeliverableItem:
+        """Independently update client confirmation or freelancer completion status."""
+        try:
+            return engine.update_deliverable_status(request)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return app
+
+
+app = create_app()
