@@ -1,3 +1,4 @@
+import { ClarivioLogo } from '../components/brand/ClarivioLogo'
 import { ArrowRightIcon } from '../components/icons/Icons'
 
 function SculpturalArch() {
@@ -150,9 +151,9 @@ export function HomePage({ onNavigateAuth }) {
           <button
             type="button"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="font-display text-2xl font-semibold tracking-[-0.025em] text-ink sm:text-[26px]"
+            className="flex items-center text-left"
           >
-            Clarivio
+            <ClarivioLogo size="md" showWordmark />
           </button>
 
           <nav

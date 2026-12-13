@@ -40,13 +40,10 @@ export function Sidebar({
           <button
             type="button"
             onClick={onNavigateHome}
-            className="flex items-center gap-3 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-champagne-hover/70"
+            className="flex items-center rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-champagne-hover/70"
             title="Return to Home"
           >
-            <ClarivioLogo className="h-8 w-8 shrink-0" />
-            <span className="font-display text-[22px] leading-none font-semibold tracking-[-0.02em] text-ink">
-              Clarivio
-            </span>
+            <ClarivioLogo size="md" showWordmark />
           </button>
 
           <button

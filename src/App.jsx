@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { LoadingState } from './components/brand/LoadingState'
 import { AppLayout } from './components/layout/AppLayout'
 import { ProfileModal } from './components/modals/ProfileModal'
 import { ThemeProvider } from './context/ThemeContext'
@@ -192,6 +193,9 @@ function ClarivioShell() {
   }
 
   const renderWorkspacePage = () => {
+    if (isLoadingProjects && activePageId !== 'history' && activePageId !== 'settings') {
+      return <LoadingState message="Loading workspace..." />
+    }
     switch (activePageId) {
       case 'dashboard':
         return (

@@ -1,38 +1,4 @@
-export function ClarivioLogo({ className = 'h-7 w-7' }) {
-  return (
-    <svg
-      viewBox="0 0 32 32"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-      aria-hidden="true"
-    >
-      <rect
-        x="1.5"
-        y="1.5"
-        width="29"
-        height="29"
-        rx="8"
-        className="fill-burgundy-soft stroke-burgundy-border"
-        strokeWidth="1.25"
-      />
-      <path
-        d="M20.75 10.6C19.45 9.45 17.75 8.85 15.85 8.85C11.7 8.85 8.65 11.95 8.65 16C8.65 20.05 11.7 23.15 15.85 23.15C17.85 23.15 19.6 22.45 20.9 21.2"
-        className="stroke-burgundy"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-      />
-      <path
-        d="M14.5 16C16.25 13.65 19.1 12.65 22.85 13.15"
-        className="stroke-ink"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        opacity="0.72"
-      />
-      <circle cx="22.85" cy="13.15" r="1.5" className="fill-burgundy" />
-    </svg>
-  )
-}
+export { ClarivioLogo, ClarivioSymbol } from '../brand/ClarivioLogo'
 
 export function NavIcon({ id, className = 'h-[18px] w-[18px]' }) {
   const shared = {

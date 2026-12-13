@@ -83,12 +83,9 @@ export function AuthPage({
         <button
           type="button"
           onClick={onBackHome}
-          className="flex items-center gap-2.5 text-left"
+          className="flex items-center text-left"
         >
-          <ClarivioLogo className="h-8 w-8" />
-          <span className="font-display text-2xl font-semibold tracking-[-0.02em] text-ink">
-            Clarivio
-          </span>
+          <ClarivioLogo size="md" showWordmark />
         </button>
 
         <button

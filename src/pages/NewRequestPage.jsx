@@ -1,3 +1,4 @@
+import { LoadingState } from '../components/brand/LoadingState'
 import { CheckIcon, PaperclipIcon } from '../components/icons/Icons'
 import { WorkflowFooter } from '../components/layout/WorkflowFooter'
 
@@ -102,9 +103,7 @@ export function NewRequestPage({
 
           <div className="mt-4">
             {isAnalyzing ? (
-              <div className="rounded-xl border border-line bg-cream-elevated px-4 py-6 text-center text-sm text-ink-muted">
-                Analysing client message...
-              </div>
+              <LoadingState message="Analysing client message..." />
             ) : analysisError ? (
               <div
                 role="alert"

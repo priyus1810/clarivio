@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { LoadingState } from '../components/brand/LoadingState'
 import { ArrowLeftIcon, PlusIcon } from '../components/icons/Icons'
 import { downloadProjectBriefPdf, formatDateLabel } from '../utils/pdfExport'
 
@@ -603,9 +604,7 @@ export function HistoryPage({
 
       <section className="flex-1 rounded-2xl border border-line-strong/80 bg-offwhite shadow-[0_10px_28px_rgba(26,22,21,0.05)]">
         {isLoading ? (
-          <div className="p-10 text-center text-sm text-ink-muted">
-            Loading project history...
-          </div>
+          <LoadingState message="Loading project history..." />
         ) : projects.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <p className="font-serif text-xl font-medium text-ink">
