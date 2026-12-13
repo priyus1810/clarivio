@@ -1,4 +1,5 @@
-import { ClarivioLogo, CloseIcon, NavIcon } from '../icons/Icons'
+import { ClarivioLogo } from '../brand/ClarivioLogo'
+import { CloseIcon, NavIcon } from '../icons/Icons'
 import { UserProfileMenu } from './UserProfileMenu'
 
 export function Sidebar({

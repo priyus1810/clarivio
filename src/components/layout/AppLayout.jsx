@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { FlowingBackground } from '../background/FlowingBackground'
-import { ClarivioLogo, MenuIcon } from '../icons/Icons'
+import { ClarivioLogo } from '../brand/ClarivioLogo'
+import { MenuIcon } from '../icons/Icons'
 import { Sidebar } from './Sidebar'
 
 export function AppLayout({

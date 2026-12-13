@@ -1,7 +1,7 @@
 import {
   createProjectRecord,
   createUserModel,
-} from '../types/models'
+} from '../types/models.js'
 
 const STORAGE_KEYS = {
   SESSION: 'clarivio_active_session',
@@ -32,29 +32,43 @@ export function isAIAgentConfigured() {
   return Boolean(adapters.aiAgent)
 }
 
-function readJson(key, fallback) {
+function getSessionStorage() {
+  if (typeof window === 'undefined') return null
+  return window.sessionStorage || window.localStorage || null
+}
+
+function isGuestUserId(userId = '') {
+  return userId === 'guest' || String(userId).startsWith('guest_')
+}
+
+function readJson(key, fallback, useSession = false) {
   if (typeof window === 'undefined') return fallback
   try {
-    const raw = window.localStorage.getItem(key)
+    const storage = useSession ? getSessionStorage() : window.localStorage
+    if (!storage) return fallback
+    const raw = storage.getItem(key)
     return raw ? JSON.parse(raw) : fallback
   } catch {
     return fallback
   }
 }
 
-function writeJson(key, value) {
+function writeJson(key, value, useSession = false) {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(key, JSON.stringify(value))
+    const storage = useSession ? getSessionStorage() : window.localStorage
+    if (!storage) return
+    storage.setItem(key, JSON.stringify(value))
   } catch {
     // Ignore storage quota / restricted environment errors
   }
 }
 
-function removeKey(key) {
+function removeKey(key, useSession = false) {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.removeItem(key)
+    const storage = useSession ? getSessionStorage() : window.localStorage
+    storage?.removeItem(key)
   } catch {
     // Ignore storage errors
   }
@@ -101,7 +115,8 @@ export async function loginWithBackend({ email, password }) {
     password,
   })
   const normalized = createUserModel(user)
-  writeJson(STORAGE_KEYS.SESSION, normalized)
+  removeKey(STORAGE_KEYS.SESSION, false)
+  writeJson(STORAGE_KEYS.SESSION, normalized, true)
   writeJson(`${STORAGE_KEYS.USER_PREFIX}${normalized.userId}`, normalized)
   return normalized
 }
@@ -129,45 +144,55 @@ export async function signUpWithBackend({
     password,
   })
   const normalized = createUserModel(user)
-  writeJson(STORAGE_KEYS.SESSION, normalized)
+  removeKey(STORAGE_KEYS.SESSION, false)
+  writeJson(STORAGE_KEYS.SESSION, normalized, true)
   writeJson(`${STORAGE_KEYS.USER_PREFIX}${normalized.userId}`, normalized)
   return normalized
 }
 
 export async function startGuestSession() {
-  const existingGuest = readJson(`${STORAGE_KEYS.USER_PREFIX}guest`, null)
+  const freshGuestId = `guest_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
   let remoteGuest = null
   if (adapters.auth?.startGuest) {
     try {
-      remoteGuest = await adapters.auth.startGuest('guest')
+      remoteGuest = await adapters.auth.startGuest(freshGuestId)
     } catch {
       // Fall back to local guest session if Backend is offline
     }
   }
+  const guestId = remoteGuest?.userId || freshGuestId
   const guestUser = createUserModel({
-    userId: 'guest',
-    fullName: existingGuest?.fullName || remoteGuest?.fullName || 'Guest',
-    username: existingGuest?.username || remoteGuest?.username || 'Guest',
-    email: existingGuest?.email || remoteGuest?.email || '',
-    contactNumber: existingGuest?.contactNumber || remoteGuest?.contactNumber || '',
-    profilePicture: existingGuest?.profilePicture || remoteGuest?.profilePicture || '',
-    preferredLanguage:
-      existingGuest?.preferredLanguage || remoteGuest?.preferredLanguage || 'English',
-    themePreference:
-      existingGuest?.themePreference || remoteGuest?.themePreference || 'light',
+    userId: guestId,
+    fullName: remoteGuest?.fullName || 'Guest',
+    username: remoteGuest?.username || 'Guest',
+    email: remoteGuest?.email || '',
+    contactNumber: remoteGuest?.contactNumber || '',
+    profilePicture: remoteGuest?.profilePicture || '',
+    preferredLanguage: remoteGuest?.preferredLanguage || 'English',
+    themePreference: remoteGuest?.themePreference || 'light',
     isGuest: true,
   })
-  writeJson(STORAGE_KEYS.SESSION, guestUser)
-  writeJson(`${STORAGE_KEYS.USER_PREFIX}guest`, guestUser)
+  removeKey(STORAGE_KEYS.SESSION, false)
+  removeKey(`${STORAGE_KEYS.USER_PREFIX}guest`, false)
+  removeKey(`${STORAGE_KEYS.PROJECTS_PREFIX}guest`, false)
+  writeJson(STORAGE_KEYS.SESSION, guestUser, true)
+  writeJson(`${STORAGE_KEYS.USER_PREFIX}${guestId}`, guestUser, true)
   return guestUser
 }
 
 export function getActiveSession() {
-  const session = readJson(STORAGE_KEYS.SESSION, null)
-  return session?.userId ? createUserModel(session) : null
+  // Never auto-restore a previous user's localStorage session after website close
+  removeKey(STORAGE_KEYS.SESSION, false)
+  const session = readJson(STORAGE_KEYS.SESSION, null, true)
+  if (!session?.userId) {
+    removeKey('clarivio_session_token', false)
+    return null
+  }
+  return createUserModel(session)
 }
 
 export async function logoutSession() {
+  const current = getActiveSession()
   if (adapters.auth?.logout) {
     try {
       await adapters.auth.logout()
@@ -175,8 +200,14 @@ export async function logoutSession() {
       // Always clear local session even if Backend logout call fails
     }
   }
-  removeKey(STORAGE_KEYS.SESSION)
-  removeKey('clarivio_session_token')
+  removeKey(STORAGE_KEYS.SESSION, true)
+  removeKey(STORAGE_KEYS.SESSION, false)
+  removeKey('clarivio_session_token', true)
+  removeKey('clarivio_session_token', false)
+  if (current?.userId && isGuestUserId(current.userId)) {
+    removeKey(`${STORAGE_KEYS.USER_PREFIX}${current.userId}`, true)
+    removeKey(`${STORAGE_KEYS.PROJECTS_PREFIX}${current.userId}`, true)
+  }
 }
 
 export async function updateUserProfile(userId, updates) {
@@ -184,8 +215,9 @@ export async function updateUserProfile(userId, updates) {
     throw new Error('No authenticated user session found.')
   }
 
+  const useSessionOnly = isGuestUserId(userId)
   const current =
-    readJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, null) ||
+    readJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, null, useSessionOnly) ||
     getActiveSession() ||
     createUserModel({ userId })
 
@@ -198,18 +230,19 @@ export async function updateUserProfile(userId, updates) {
   if (adapters.users?.updateProfile) {
     const remoteUser = await adapters.users.updateProfile(userId, nextUser)
     const normalized = createUserModel(remoteUser)
-    writeJson(STORAGE_KEYS.SESSION, normalized)
-    writeJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, normalized)
+    writeJson(STORAGE_KEYS.SESSION, normalized, true)
+    writeJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, normalized, useSessionOnly)
     return normalized
   }
 
-  writeJson(STORAGE_KEYS.SESSION, nextUser)
-  writeJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, nextUser)
+  writeJson(STORAGE_KEYS.SESSION, nextUser, true)
+  writeJson(`${STORAGE_KEYS.USER_PREFIX}${userId}`, nextUser, useSessionOnly)
   return nextUser
 }
 
 export async function fetchUserProjects(userId) {
   if (!userId) return []
+  const useSessionOnly = isGuestUserId(userId)
 
   if (adapters.projects?.list) {
     try {
@@ -217,22 +250,23 @@ export async function fetchUserProjects(userId) {
       const scoped = Array.isArray(remoteProjects)
         ? remoteProjects.filter((p) => p.userId === userId)
         : []
-      writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped)
+      writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped, useSessionOnly)
       return scoped
     } catch {
       // Fall back to cached local projects when offline
     }
   }
 
-  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
+  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
   return Array.isArray(stored)
     ? stored.filter((project) => project.userId === userId)
     : []
 }
 
 function persistUserProjects(userId, projects) {
+  const useSessionOnly = isGuestUserId(userId)
   const scoped = projects.filter((project) => project.userId === userId)
-  writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped)
+  writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped, useSessionOnly)
   return scoped
 }
 
@@ -249,7 +283,8 @@ async function syncProjectRecord(updatedProject) {
 
 function upsertCachedProject(userId, updatedProject) {
   if (!userId || !updatedProject?.projectId) return
-  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
+  const useSessionOnly = isGuestUserId(userId)
+  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
   const list = Array.isArray(stored)
     ? stored.filter((project) => project.userId === userId)
     : []
@@ -356,7 +391,8 @@ export async function runProjectAnalysis(userId, project) {
 }
 
 async function getProjectsForMutation(userId) {
-  const cached = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
+  const useSessionOnly = isGuestUserId(userId)
+  const cached = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
   if (Array.isArray(cached) && cached.length > 0) {
     return cached.filter((project) => project.userId === userId)
   }

@@ -14,21 +14,35 @@ const JOB_MAX_WAIT_MS = 45 * 60 * 1000
 
 const SESSION_TOKEN_STORAGE_KEY = 'clarivio_session_token'
 
+function getTokenStorage() {
+  if (typeof window === 'undefined') return null
+  return window.sessionStorage || window.localStorage || null
+}
+
 export function getSessionToken() {
-  if (typeof window === 'undefined' || !window.localStorage) return ''
+  const storage = getTokenStorage()
+  if (!storage) return ''
   try {
-    return window.localStorage.getItem(SESSION_TOKEN_STORAGE_KEY) || ''
+    const token = storage.getItem(SESSION_TOKEN_STORAGE_KEY) || ''
+    if (!token && window.sessionStorage && window.localStorage) {
+      window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY)
+    }
+    return token
   } catch {
     return ''
   }
 }
 
 export function setSessionToken(token) {
-  if (typeof window === 'undefined' || !window.localStorage) return
+  const storage = getTokenStorage()
+  if (!storage) return
   try {
     if (token && String(token).trim()) {
-      window.localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, String(token).trim())
+      storage.setItem(SESSION_TOKEN_STORAGE_KEY, String(token).trim())
     } else {
+      storage.removeItem(SESSION_TOKEN_STORAGE_KEY)
+    }
+    if (window.sessionStorage && window.localStorage) {
       window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY)
     }
   } catch {
