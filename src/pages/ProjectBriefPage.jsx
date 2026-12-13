@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { CheckIcon, CopyIcon } from '../components/icons/Icons'
+import { SectionRefreshControl } from '../components/common/SectionRefreshControl'
+import { CheckIcon, CopyIcon, RefreshIcon } from '../components/icons/Icons'
 import { WorkflowFooter } from '../components/layout/WorkflowFooter'
 import {
   downloadProjectBriefPdf,
@@ -9,13 +10,13 @@ import {
 
 function displayText(value) {
   const cleaned = typeof value === 'string' ? value.trim() : ''
-  return cleaned || 'Not Specified'
+  return cleaned || 'Not specified'
 }
 
 function displayList(items) {
-  if (!Array.isArray(items)) return ['Not Specified']
+  if (!Array.isArray(items)) return ['Not specified']
   const cleaned = items.map((item) => String(item).trim()).filter(Boolean)
-  return cleaned.length > 0 ? cleaned : ['Not Specified']
+  return cleaned.length > 0 ? cleaned : ['Not specified']
 }
 
 function BriefRow({ label, value }) {
@@ -54,6 +55,13 @@ function BriefList({ label, items }) {
 
 export function ProjectBriefPage({
   project,
+  jobProgress = null,
+  isReanalyzingProject = false,
+  reanalyzeError = '',
+  onReanalyzeProject,
+  refreshingSections = {},
+  sectionErrors = {},
+  onRefreshSection,
   onSaveBrief,
   onPrevious,
   onGoToDashboard,
@@ -219,14 +227,58 @@ export function ProjectBriefPage({
     setDraft((prev) => ({ ...prev, [field]: event.target.value }))
   }
 
+  const isBriefPending =
+    jobProgress?.pendingPages?.includes('project_brief') &&
+    (jobProgress.status === 'queued' || jobProgress.status === 'running')
+
   return (
     <div className="flex flex-1 flex-col">
+      {isBriefPending && (
+        <p
+          role="status"
+          className="mb-4 rounded-xl border border-line bg-offwhite px-4 py-2.5 text-xs text-ink-muted"
+        >
+          Compiling final consolidated Project Brief in background — fields update automatically once complete.
+        </p>
+      )}
       <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <h1 className="font-display text-3xl font-semibold tracking-[-0.02em] text-ink sm:text-4xl">
           Project Brief
         </h1>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {!isEditing && (
+            <SectionRefreshControl
+              section="project_brief"
+              label="Project Brief"
+              lastUpdated={
+                project.sectionTimestamps?.project_brief || project.updatedAt
+              }
+              isRefreshing={Boolean(refreshingSections.project_brief)}
+              disabled={isReanalyzingProject}
+              error={sectionErrors.project_brief || ''}
+              onRefresh={onRefreshSection}
+            />
+          )}
+
+          {!isEditing && onReanalyzeProject && (
+            <button
+              type="button"
+              disabled={isReanalyzingProject}
+              onClick={onReanalyzeProject}
+              className="inline-flex items-center gap-2 rounded-full border border-burgundy-border bg-burgundy-soft px-4 py-2 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              <RefreshIcon
+                className={`h-3.5 w-3.5 ${isReanalyzingProject ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {isReanalyzingProject
+                  ? 'Re-analysing Project...'
+                  : 'Re-analyse Entire Project'}
+              </span>
+            </button>
+          )}
+
           {!isEditing && (
             <button
               type="button"
@@ -264,6 +316,25 @@ export function ProjectBriefPage({
           </button>
         </div>
       </header>
+
+      {reanalyzeError && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-burgundy-border bg-burgundy-soft px-4 py-2.5 text-xs text-burgundy"
+        >
+          <span>{reanalyzeError}</span>
+          {onReanalyzeProject && (
+            <button
+              type="button"
+              disabled={isReanalyzingProject}
+              onClick={onReanalyzeProject}
+              className="font-semibold underline underline-offset-2"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       <article className="flex-1 rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_10px_30px_rgba(26,22,21,0.05)] sm:p-9">
         {isEditing ? (
@@ -585,55 +656,110 @@ export function ProjectBriefPage({
           </form>
         ) : (
           <div className="space-y-8">
-            {/* 1. Client's Original Message */}
-            <section>
-              <h2 className="font-serif text-xl font-medium text-burgundy">
-                1. Client&apos;s Original Message
+            {/* Document Header Card */}
+            <section className="rounded-2xl border border-line bg-cream-elevated p-5">
+              <p className="text-[11px] font-semibold tracking-[0.14em] text-burgundy uppercase">
+                Executive Project Document
+              </p>
+              <h2 className="mt-1 font-display text-2xl font-semibold text-ink sm:text-3xl">
+                {displayText(overview.projectTitle || project.projectTitle || 'Project Overview')}
               </h2>
-              <p className="mt-3 whitespace-pre-wrap rounded-xl border border-line bg-cream-elevated px-4 py-3.5 text-sm leading-relaxed text-ink">
-                {displayText(project.originalClientMessage)}
+              <p className="mt-1 text-xs text-ink-muted">
+                {overview.projectType ? `${overview.projectType} · ` : ''}
+                Version v{project.versionNumber || 1}.0 · Updated {formatDateLabel(project.updatedAt)}
               </p>
             </section>
 
-            {/* 2. Project Overview */}
+            {/* 1. Project Overview & Client Request */}
             <section className="border-t border-line pt-6">
               <h2 className="font-serif text-xl font-medium text-burgundy">
-                2. Project Overview
+                1. Project Overview
               </h2>
               <dl className="mt-4 grid gap-4 sm:grid-cols-2">
                 <BriefRow
                   label="Project Title"
-                  value={overview.projectTitle || project.projectTitle}
+                  value={overview.projectTitle || project.projectTitle || 'Project Overview'}
                 />
                 <BriefRow label="Project Type" value={overview.projectType} />
                 <div className="sm:col-span-2">
                   <BriefRow
-                    label="Project Description"
+                    label="Summary"
                     value={overview.projectDescription}
                   />
                 </div>
                 <div className="sm:col-span-2">
                   <BriefRow
-                    label="Summary of Requirements"
-                    value={overview.requirementsSummary}
+                    label="Original Client Message"
+                    value={project.originalClientMessage}
                   />
                 </div>
               </dl>
             </section>
 
-            {/* 3. Expected Outcomes */}
+            {/* 2. Client Requirements & Evidence */}
             <section className="border-t border-line pt-6">
               <h2 className="font-serif text-xl font-medium text-burgundy">
-                3. Expected Outcomes
+                2. Client Requirements &amp; Evidence
+              </h2>
+              <div className="mt-4 grid gap-4 md:grid-cols-3">
+                <div className="rounded-xl border border-line bg-cream-elevated p-4">
+                  <BriefList
+                    label="Confirmed Requirements"
+                    items={
+                      (project.analysis?.confirmedInformation || []).map(
+                        (item) => item.title || item.text || String(item)
+                      )
+                    }
+                  />
+                </div>
+                <div className="rounded-xl border border-burgundy-border/70 bg-burgundy-soft/20 p-4">
+                  <BriefList
+                    label="Unclear Requirements"
+                    items={
+                      (project.analysis?.unclearInformation || []).map(
+                        (item) => item.title || item.text || String(item)
+                      )
+                    }
+                  />
+                </div>
+                <div className="rounded-xl border border-line-strong bg-champagne/35 p-4">
+                  <BriefList
+                    label="Missing Information"
+                    items={
+                      (project.analysis?.missingInformation || []).map(
+                        (item) => item.title || item.text || String(item)
+                      )
+                    }
+                  />
+                </div>
+              </div>
+              <div className="mt-4">
+                <BriefList
+                  label="Supporting Client Evidence"
+                  items={
+                    brief.structuredDetails?.evidence?.length
+                      ? brief.structuredDetails.evidence
+                      : (project.clarityHub?.evidenceTracking || []).map((ev) =>
+                          ev?.excerpt ? `"${ev.excerpt}"` : ''
+                        )
+                  }
+                />
+              </div>
+            </section>
+
+            {/* 3. Scope, Features & Expected Outcomes */}
+            <section className="border-t border-line pt-6">
+              <h2 className="font-serif text-xl font-medium text-burgundy">
+                3. Scope &amp; Features
               </h2>
               <dl className="mt-4 space-y-4">
                 <BriefRow
-                  label="Client's Expected Results"
+                  label="Expected Results"
                   value={outcomes.expectedResults}
                 />
                 <div className="grid gap-4 sm:grid-cols-2">
                   <BriefList
-                    label="Project Objectives"
+                    label="Confirmed Scope Highlights"
                     items={outcomes.projectObjectives}
                   />
                   <BriefList
@@ -644,10 +770,47 @@ export function ProjectBriefPage({
               </dl>
             </section>
 
-            {/* 4. Design Direction */}
+            {/* 4. Constraints, Budget & Timeline */}
             <section className="border-t border-line pt-6">
               <h2 className="font-serif text-xl font-medium text-burgundy">
-                4. Design Direction
+                4. Constraints, Budget &amp; Timeline
+              </h2>
+              <dl className="mt-4 grid gap-4 sm:grid-cols-2">
+                <BriefRow
+                  label="Budget"
+                  value={brief.structuredDetails?.budget || (timeline.expectedDuration?.replace(/^Budget:\s*/i, '') || '')}
+                />
+                <BriefRow
+                  label="Timeline & Deadline"
+                  value={timeline.projectDeadline}
+                />
+                <BriefRow
+                  label="Budget & Timeline Readiness"
+                  value={timeline.deliverySchedule}
+                />
+                <BriefRow
+                  label="Project Constraints"
+                  value={constraints.projectLimitations}
+                />
+                <div className="sm:col-span-2">
+                  <BriefRow
+                    label="Missing Resources"
+                    value={constraints.missingResources}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <BriefList
+                    label="Project Milestones"
+                    items={timeline.milestones}
+                  />
+                </div>
+              </dl>
+            </section>
+
+            {/* 5. Design Direction & Visual Resources */}
+            <section className="border-t border-line pt-6">
+              <h2 className="font-serif text-xl font-medium text-burgundy">
+                5. Design Direction &amp; Visual Resources
               </h2>
               <dl className="mt-4 grid gap-4 sm:grid-cols-2">
                 <BriefRow
@@ -655,90 +818,76 @@ export function ProjectBriefPage({
                   value={design.confirmedVisualPreferences}
                 />
                 <BriefRow
-                  label="Colour Preferences"
+                  label="Suggested Colour Palette"
                   value={design.colourPreferences}
                 />
                 <BriefRow
-                  label="Typography Preferences"
+                  label="Suggested Typography"
                   value={design.typographyPreferences}
                 />
                 <BriefRow
-                  label="Unconfirmed Design Preferences"
+                  label="Unconfirmed Visual Terms"
                   value={design.unconfirmedDesignPreferences}
                 />
                 <div className="sm:col-span-2">
                   <BriefList
-                    label="Design References"
+                    label="Visual Concepts"
                     items={design.designReferences}
                   />
                 </div>
               </dl>
+              {(project.visualResources?.moodboards || []).some((m) => m.imageUrl) && (
+                <div className="mt-4 grid gap-3 sm:grid-cols-3 md:grid-cols-5">
+                  {project.visualResources.moodboards
+                    .filter((m) => m.imageUrl)
+                    .slice(0, 5)
+                    .map((m) => (
+                      <div
+                        key={m.conceptId || m.id}
+                        className="overflow-hidden rounded-xl border border-line bg-cream-elevated"
+                      >
+                        <img
+                          src={m.imageUrl}
+                          alt={m.title}
+                          className="aspect-[4/3] w-full object-cover"
+                        />
+                        <p className="truncate px-2.5 py-1.5 text-[11px] font-medium text-ink">
+                          {m.title}
+                        </p>
+                      </div>
+                    ))}
+                </div>
+              )}
             </section>
 
-            {/* 5. Timeline */}
+            {/* 6. Clarification Questions & Deliverables Checklist */}
             <section className="border-t border-line pt-6">
               <h2 className="font-serif text-xl font-medium text-burgundy">
-                5. Timeline
+                6. Clarification Questions &amp; Deliverables
               </h2>
-              <dl className="mt-4 grid gap-4 sm:grid-cols-2">
-                <BriefRow
-                  label="Project Deadline"
-                  value={timeline.projectDeadline}
-                />
-                <BriefRow
-                  label="Expected Duration"
-                  value={timeline.expectedDuration}
-                />
-                <BriefList label="Milestones" items={timeline.milestones} />
-                <BriefRow
-                  label="Delivery Schedule"
-                  value={timeline.deliverySchedule}
-                />
-              </dl>
-            </section>
-
-            {/* 6. Questions for Client */}
-            <section className="border-t border-line pt-6">
-              <h2 className="font-serif text-xl font-medium text-burgundy">
-                6. Questions for Client
-              </h2>
-              <dl className="mt-4">
+              <div className="mt-4 grid gap-6 lg:grid-cols-2">
                 <BriefList
-                  label="Open Clarification Questions"
+                  label="Open Questions for Client"
                   items={brief.questionsForClient}
                 />
-              </dl>
-            </section>
-
-            {/* 7. Constraints & Notes */}
-            <section className="border-t border-line pt-6">
-              <h2 className="font-serif text-xl font-medium text-burgundy">
-                7. Constraints &amp; Notes
-              </h2>
-              <dl className="mt-4 grid gap-4 sm:grid-cols-2">
-                <BriefRow
-                  label="Missing Resources"
-                  value={constraints.missingResources}
-                />
-                <BriefRow
-                  label="Unconfirmed Requirements"
-                  value={constraints.unconfirmedRequirements}
-                />
-                <BriefRow
-                  label="Project Limitations"
-                  value={constraints.projectLimitations}
-                />
-                <BriefRow
-                  label="Important Dependencies"
-                  value={constraints.importantDependencies}
-                />
-                <div className="sm:col-span-2">
+                <div>
                   <BriefRow
-                    label="Items Requiring Client Approval"
+                    label="Deliverables Overview"
                     value={constraints.itemsRequiringApproval}
                   />
+                  <div className="mt-3">
+                    <BriefList
+                      label="Checklist Items"
+                      items={
+                        (project.questionsAndChecklist?.deliverablesChecklist || []).map(
+                          (item) =>
+                            `${item.text} (${item.completed ? 'Done' : 'Pending'})`
+                        )
+                      }
+                    />
+                  </div>
                 </div>
-              </dl>
+              </div>
             </section>
 
             {/* Footer Metadata: Last Updated & Version Number */}

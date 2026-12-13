@@ -1,35 +1,72 @@
+import { useId } from 'react'
+
 export function ClarivioLogo({ className = 'h-7 w-7' }) {
+  const uid = useId().replace(/:/g, '_')
+  const gradId = `clarivio-logo-grad-${uid}`
+  const clipId = `clarivio-logo-clip-${uid}`
+
   return (
     <svg
-      viewBox="0 0 32 32"
+      viewBox="0 0 64 64"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
       aria-hidden="true"
+      className={`inline-block shrink-0 select-none ${className}`}
     >
+      <defs>
+        <linearGradient
+          id={gradId}
+          x1="12"
+          y1="4"
+          x2="36"
+          y2="44"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" stopColor="var(--arch-burgundy-end, #A8325B)" />
+          <stop offset="100%" stopColor="var(--accent, #6D1F35)" />
+        </linearGradient>
+        <clipPath id={clipId}>
+          <rect
+            x="4.6"
+            y="7.5"
+            width="40"
+            height="33"
+            rx="10.5"
+            transform="rotate(-38 24.6 24.0)"
+          />
+        </clipPath>
+      </defs>
       <rect
-        x="1.5"
-        y="1.5"
-        width="29"
-        height="29"
-        rx="8"
-        className="fill-burgundy-soft stroke-burgundy-border"
-        strokeWidth="1.25"
+        x="4.6"
+        y="7.5"
+        width="40"
+        height="33"
+        rx="10.5"
+        transform="rotate(-38 24.6 24.0)"
+        fill={`url(#${gradId})`}
       />
-      <path
-        d="M20.75 10.6C19.45 9.45 17.75 8.85 15.85 8.85C11.7 8.85 8.65 11.95 8.65 16C8.65 20.05 11.7 23.15 15.85 23.15C17.85 23.15 19.6 22.45 20.9 21.2"
-        className="stroke-burgundy"
-        strokeWidth="1.8"
-        strokeLinecap="round"
+      <rect
+        x="19.25"
+        y="23.25"
+        width="40"
+        height="33"
+        rx="10.5"
+        transform="rotate(-38 39.25 39.75)"
+        fill="#DEC1B1"
+        fillOpacity="0.82"
       />
-      <path
-        d="M14.5 16C16.25 13.65 19.1 12.65 22.85 13.15"
-        className="stroke-ink"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        opacity="0.72"
-      />
-      <circle cx="22.85" cy="13.15" r="1.5" className="fill-burgundy" />
+      <g clipPath={`url(#${clipId})`}>
+        <rect
+          x="19.25"
+          y="23.25"
+          width="40"
+          height="33"
+          rx="10.5"
+          transform="rotate(-38 39.25 39.75)"
+          fill="var(--arch-burgundy-start, #4F1224)"
+          fillOpacity="0.9"
+        />
+      </g>
     </svg>
   )
 }
@@ -581,6 +618,32 @@ export function DocumentCheckIcon({ className = 'h-5 w-5' }) {
         d="M7.25 11.25L9.1 13.1L12.75 9.25"
         stroke="currentColor"
         strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+export function RefreshIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M16.25 10A6.25 6.25 0 1 1 14.42 5.58"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+      <path
+        d="M14.75 2.75V6.1H11.4"
+        stroke="currentColor"
+        strokeWidth="1.5"
         strokeLinecap="round"
         strokeLinejoin="round"
       />

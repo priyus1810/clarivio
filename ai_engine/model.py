@@ -38,12 +38,31 @@ class StructuredOutputError(ValueError):
 
 
 def _extract_json_text(raw_text: str) -> str:
-    """Strip accidental markdown code fences around a JSON payload."""
+    """Strip accidental markdown code fences or prose around a JSON payload."""
     cleaned = raw_text.strip()
     fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, re.DOTALL | re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()
+    if not cleaned.startswith("{") and not cleaned.startswith("["):
+        first_obj = cleaned.find("{")
+        last_obj = cleaned.rfind("}")
+        if first_obj != -1 and last_obj > first_obj:
+            return cleaned[first_obj : last_obj + 1]
     return cleaned
+
+
+def _compact_json_schema(node: Any, *, inside_properties: bool = False) -> Any:
+    """Remove redundant JSON Schema title strings without stripping model properties named title."""
+    if isinstance(node, dict):
+        compacted: dict[str, Any] = {}
+        for k, v in node.items():
+            if not inside_properties and k == "title" and isinstance(v, str):
+                continue
+            compacted[k] = _compact_json_schema(v, inside_properties=(k == "properties"))
+        return compacted
+    if isinstance(node, list):
+        return [_compact_json_schema(item, inside_properties=False) for item in node]
+    return node
 
 
 def _build_messages(
@@ -130,18 +149,22 @@ class OllamaModelClient:
         temperature: float,
         think: bool,
         response_format: dict[str, Any] | str | None = None,
+        num_predict: int | None = None,
     ) -> str:
         """Execute a single chat call against local Ollama and return message text."""
-        options = {
+        options: dict[str, Any] = {
             "temperature": temperature,
             "num_ctx": self.config.num_ctx,
         }
+        if num_predict is not None and num_predict > 0:
+            options["num_predict"] = num_predict
         try:
             response = self._client.chat(
                 model=self.config.model_name,
                 messages=messages,
                 stream=False,
                 think=think,
+                keep_alive=self.config.keep_alive,
                 format=response_format,
                 options=options,
             )
@@ -175,6 +198,7 @@ class OllamaModelClient:
         temperature: float | None = None,
         think: bool | None = None,
         history: Sequence[dict[str, str]] | None = None,
+        num_predict: int | None = None,
     ) -> str:
         """Generate a plain-text response from the configured local model."""
         chosen_temp = (
@@ -187,7 +211,12 @@ class OllamaModelClient:
             temperature=chosen_temp,
             think=chosen_think,
             response_format=None,
+            num_predict=num_predict,
         )
+
+    def is_live_ollama_client(self) -> bool:
+        """Return True when backed by a real ollama.Client rather than an offline test stub."""
+        return isinstance(self._client, ollama.Client)
 
     def generate_structured(
         self,
@@ -199,6 +228,7 @@ class OllamaModelClient:
         think: bool | None = None,
         history: Sequence[dict[str, str]] | None = None,
         max_retries: int | None = None,
+        num_predict: int | None = None,
     ) -> T:
         """Generate and validate JSON output matching a Pydantic schema."""
         chosen_temp = (
@@ -207,9 +237,10 @@ class OllamaModelClient:
         chosen_think = self.config.default_think if think is None else think
         retries = self.config.max_retries if max_retries is None else max_retries
 
-        schema = response_model.model_json_schema()
+        schema = _compact_json_schema(response_model.model_json_schema())
         messages = _build_messages(system_prompt, user_prompt, history=history)
         last_error: Exception | None = None
+        current_num_predict = num_predict
 
         for attempt in range(retries + 1):
             raw_output = self._chat(
@@ -217,6 +248,7 @@ class OllamaModelClient:
                 temperature=chosen_temp,
                 think=chosen_think,
                 response_format=schema,
+                num_predict=current_num_predict,
             )
             cleaned_json = _extract_json_text(raw_output)
             try:
@@ -225,6 +257,8 @@ class OllamaModelClient:
                 last_error = exc
                 if attempt >= retries:
                     break
+                if current_num_predict is not None and "EOF" in str(exc):
+                    current_num_predict = min(2400, int(current_num_predict * 1.5))
                 messages.append({"role": "assistant", "content": raw_output})
                 messages.append(
                     {
@@ -241,4 +275,25 @@ class OllamaModelClient:
             f"Failed to parse valid {response_model.__name__} JSON after "
             f"{retries + 1} attempt(s): {last_error}"
         )
+
+    def preload_model(self) -> bool:
+        """Warm Qwen weights into Ollama memory so user requests skip cold-load delay."""
+        try:
+            generate_fn = getattr(self._client, "generate", None)
+            if callable(generate_fn):
+                generate_fn(
+                    model=self.config.model_name,
+                    prompt="",
+                    keep_alive=self.config.keep_alive,
+                )
+            else:
+                self._chat(
+                    [{"role": "user", "content": "ok"}],
+                    temperature=0.0,
+                    think=False,
+                    num_predict=1,
+                )
+            return True
+        except Exception:
+            return False
 

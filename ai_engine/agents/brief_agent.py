@@ -101,17 +101,38 @@ class BriefAgent:
         design: DesignSuite,
         comparison: OldVsNewComparison,
         think: bool = False,
+        use_llm: bool = True,
     ) -> ProjectBriefReport:
         """Synthesize a structured ProjectBriefReport grounded in all analysis sections."""
-        draft = self.model_client.generate_structured(
-            system_prompt=_SYSTEM_PROMPT,
-            user_prompt=_build_brief_prompt(
-                extraction, ambiguity, advisor, deliverables, design, comparison
-            ),
-            response_model=_LLMBriefDraft,
-            temperature=self.model_client.config.factual_temperature,
-            think=think,
-        )
+        if use_llm:
+            draft = self.model_client.generate_structured(
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=_build_brief_prompt(
+                    extraction, ambiguity, advisor, deliverables, design, comparison
+                ),
+                response_model=_LLMBriefDraft,
+                temperature=self.model_client.config.factual_temperature,
+                think=think,
+            )
+        else:
+            delta_note = ""
+            if comparison.has_previous_analysis and comparison.clarity_score_delta is not None:
+                sign = "+" if comparison.clarity_score_delta >= 0 else ""
+                delta_note = (
+                    f" Clarity changed by {sign}{comparison.clarity_score_delta}% after follow-up."
+                )
+            draft = _LLMBriefDraft(
+                executive_overview=(
+                    f"{extraction.summary.strip()} "
+                    f"Overall clarity is {extraction.clarity.overall_score}% "
+                    f"({extraction.clarity.overall_level}).{delta_note}"
+                ).strip(),
+                recommended_next_steps=[
+                    *[q.question for q in advisor.clarification_questions[:3]],
+                    *[s.recommendation for s in advisor.freelancer_suggestions[:2]],
+                ]
+                or ["Review open scope items and confirm missing details with the client."],
+            )
 
         confirmed_highlights = [
             f"{r.title}: {r.description}"

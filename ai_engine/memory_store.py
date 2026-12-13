@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +42,7 @@ class ProjectMemoryStore:
     def __init__(self, storage_path: Path | str | None = None) -> None:
         self._storage_path = Path(storage_path) if storage_path else None
         self._projects: dict[str, _StoredProjectState] = {}
+        self._lock = threading.RLock()
         if self._storage_path and self._storage_path.exists():
             self._load()
 
@@ -59,14 +61,15 @@ class ProjectMemoryStore:
     def _persist(self) -> None:
         if not self._storage_path:
             return
-        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
-        serialized = {
-            pid: state.model_dump(mode="json")
-            for pid, state in self._projects.items()
-        }
-        self._storage_path.write_text(
-            json.dumps(serialized, indent=2), encoding="utf-8"
-        )
+        with self._lock:
+            self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                pid: state.model_dump(mode="json")
+                for pid, state in self._projects.items()
+            }
+            self._storage_path.write_text(
+                json.dumps(serialized, indent=2), encoding="utf-8"
+            )
 
     def _get_or_create(self, project_id: str) -> _StoredProjectState:
         cleaned_id = project_id.strip()
@@ -160,19 +163,20 @@ class ProjectMemoryStore:
 
     def save_design_suite(self, project_id: str, design: DesignSuite) -> DesignSuite:
         """Store or replace the active DesignSuite and sync the latest report snapshot."""
-        state = self._get_or_create(project_id)
-        state.design_suite = design
-        if state.latest_analysis is not None:
-            updated_latest = state.latest_analysis.model_copy(update={"design": design})
-            state.latest_analysis = updated_latest
-            state.reports = [
-                updated_latest
-                if report.analysis_version == updated_latest.analysis_version
-                else report
-                for report in state.reports
-            ]
-        self._persist()
-        return design
+        with self._lock:
+            state = self._get_or_create(project_id)
+            state.design_suite = design
+            if state.latest_analysis is not None:
+                updated_latest = state.latest_analysis.model_copy(update={"design": design})
+                state.latest_analysis = updated_latest
+                state.reports = [
+                    updated_latest
+                    if report.analysis_version == updated_latest.analysis_version
+                    else report
+                    for report in state.reports
+                ]
+            self._persist()
+            return design
 
     def get_design_suite(self, project_id: str) -> DesignSuite | None:
         """Return stored DesignSuite for a project, if present."""

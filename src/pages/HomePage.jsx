@@ -1,4 +1,4 @@
-import { ArrowRightIcon } from '../components/icons/Icons'
+import { ArrowRightIcon, ClarivioLogo } from '../components/icons/Icons'
 
 function SculpturalArch() {
   return (
@@ -134,7 +134,7 @@ function SculpturalArch() {
   )
 }
 
-export function HomePage({ onNavigateAuth }) {
+export function HomePage({ onNavigateAuth, onOpenSettings }) {
   const scrollToSection = (sectionId) => {
     const element = document.getElementById(sectionId)
     if (element) {
@@ -150,9 +150,10 @@ export function HomePage({ onNavigateAuth }) {
           <button
             type="button"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="font-display text-2xl font-semibold tracking-[-0.025em] text-ink sm:text-[26px]"
+            className="flex items-center gap-2.5 font-display text-2xl font-semibold tracking-[-0.025em] text-ink sm:text-[26px]"
           >
-            Clarivio
+            <ClarivioLogo className="h-7 w-7" />
+            <span>Clarivio</span>
           </button>
 
           <nav
@@ -196,11 +197,10 @@ export function HomePage({ onNavigateAuth }) {
             </button>
             <button
               type="button"
-              onClick={() => onNavigateAuth('signup')}
-              className="inline-flex items-center gap-2 rounded-full bg-burgundy px-5 py-2 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover sm:px-6"
+              onClick={() => (onOpenSettings ? onOpenSettings() : onNavigateAuth('signup'))}
+              className="rounded-full bg-burgundy px-5 py-2 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover sm:px-6"
             >
-              <span>Get Started</span>
-              <ArrowRightIcon className="h-4 w-4" />
+              Settings
             </button>
           </div>
         </header>
@@ -259,7 +259,7 @@ export function HomePage({ onNavigateAuth }) {
           <div className="mt-10 grid gap-6 md:grid-cols-3">
             <div className="rounded-xl border border-line bg-offwhite p-6">
               <h3 className="font-serif text-xl font-medium text-ink">
-                AI Analysis &amp; Classification
+                Requirement Analysis &amp; Classification
               </h3>
               <p className="mt-2 text-sm leading-relaxed text-ink-muted">
                 Reads client messages and separates confirmed, unclear, and

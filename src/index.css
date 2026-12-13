@@ -16,6 +16,7 @@
   --accent: #6d1f35;
   --accent-hover: #581729;
   --accent-soft: rgba(109, 31, 53, 0.085);
+  --accent-shadow: 0 2px 8px rgba(109, 31, 53, 0.18);
   --accent-contrast: #faf6ef;
   --muted-burgundy: #8a4f5e;
   --muted-burgundy-border: rgba(109, 31, 53, 0.22);
@@ -49,6 +50,7 @@
   --accent: #8e364d;
   --accent-hover: #a1435c;
   --accent-soft: rgba(161, 67, 92, 0.16);
+  --accent-shadow: 0 2px 8px rgba(161, 67, 92, 0.22);
   --accent-contrast: #fbf7f0;
   --muted-burgundy: #be7b8c;
   --muted-burgundy-border: rgba(190, 123, 140, 0.28);
@@ -106,6 +108,7 @@
     min-height: 100dvh;
     background-color: var(--bg-primary);
     color: var(--text-primary);
+    accent-color: var(--accent);
     transition: background-color 240ms ease, color 240ms ease;
   }
 
@@ -169,4 +172,23 @@
   .clarivio-lines-drift {
     animation: none;
   }
+}
+
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-density="compact"] main {
+  padding-top: 1rem;
+  padding-bottom: 1.5rem;
+}
+
+[data-density="spacious"] main {
+  padding-top: 2.75rem;
+  padding-bottom: 3rem;
 }

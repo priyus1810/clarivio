@@ -61,11 +61,21 @@ function removeKey(key) {
 }
 
 function deriveTitleFromMessage(message = '') {
-  const firstLine = message.trim().split(/[\r\n.!?]/)[0]?.trim() ?? ''
-  if (!firstLine) return 'Untitled Project'
-  const words = firstLine.split(/\s+/).filter(Boolean).slice(0, 6)
-  const joined = words.join(' ')
-  return words.length >= 6 ? `${joined}...` : joined
+  const cleaned = message.trim()
+  if (!cleaned) return 'Project Overview'
+  const lines = cleaned
+    .split(/[\r\n]+/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const substantive =
+    lines.find(
+      (line) => !/^(hi|hello|hey|dear|greetings)\b[\s,!.]*$/i.test(line)
+    ) || lines[0]
+  if (/^(hi|hello|hey|dear|i'm|i am|we need|we want|looking for|can you)/i.test(substantive)) {
+    return 'Project Overview'
+  }
+  const words = substantive.split(/\s+/).filter(Boolean).slice(0, 6)
+  return words.length > 0 ? words.join(' ') : 'Project Overview'
 }
 
 function computeCompletionStatus(checklist = []) {
@@ -126,15 +136,26 @@ export async function signUpWithBackend({
 
 export async function startGuestSession() {
   const existingGuest = readJson(`${STORAGE_KEYS.USER_PREFIX}guest`, null)
+  let remoteGuest = null
+  if (adapters.auth?.startGuest) {
+    try {
+      remoteGuest = await adapters.auth.startGuest('guest')
+    } catch {
+      // Fall back to local guest session if Backend is offline
+    }
+  }
   const guestUser = createUserModel({
     userId: 'guest',
-    fullName: existingGuest?.fullName || 'Guest',
-    username: existingGuest?.username || 'Guest',
-    email: existingGuest?.email || '',
-    contactNumber: existingGuest?.contactNumber || '',
-    profilePicture: existingGuest?.profilePicture || '',
-    preferredLanguage: existingGuest?.preferredLanguage || 'English',
-    themePreference: existingGuest?.themePreference || 'light',
+    fullName: existingGuest?.fullName || remoteGuest?.fullName || 'Guest',
+    username: existingGuest?.username || remoteGuest?.username || 'Guest',
+    email: existingGuest?.email || remoteGuest?.email || '',
+    contactNumber: existingGuest?.contactNumber || remoteGuest?.contactNumber || '',
+    profilePicture: existingGuest?.profilePicture || remoteGuest?.profilePicture || '',
+    preferredLanguage:
+      existingGuest?.preferredLanguage || remoteGuest?.preferredLanguage || 'English',
+    themePreference:
+      existingGuest?.themePreference || remoteGuest?.themePreference || 'light',
+    isGuest: true,
   })
   writeJson(STORAGE_KEYS.SESSION, guestUser)
   writeJson(`${STORAGE_KEYS.USER_PREFIX}guest`, guestUser)
@@ -148,9 +169,14 @@ export function getActiveSession() {
 
 export async function logoutSession() {
   if (adapters.auth?.logout) {
-    await adapters.auth.logout()
+    try {
+      await adapters.auth.logout()
+    } catch {
+      // Always clear local session even if Backend logout call fails
+    }
   }
   removeKey(STORAGE_KEYS.SESSION)
+  removeKey('clarivio_session_token')
 }
 
 export async function updateUserProfile(userId, updates) {
@@ -186,12 +212,16 @@ export async function fetchUserProjects(userId) {
   if (!userId) return []
 
   if (adapters.projects?.list) {
-    const remoteProjects = await adapters.projects.list(userId)
-    const scoped = Array.isArray(remoteProjects)
-      ? remoteProjects.filter((p) => p.userId === userId)
-      : []
-    writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped)
-    return scoped
+    try {
+      const remoteProjects = await adapters.projects.list(userId)
+      const scoped = Array.isArray(remoteProjects)
+        ? remoteProjects.filter((p) => p.userId === userId)
+        : []
+      writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped)
+      return scoped
+    } catch {
+      // Fall back to cached local projects when offline
+    }
   }
 
   const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
@@ -206,11 +236,43 @@ function persistUserProjects(userId, projects) {
   return scoped
 }
 
-export async function createProjectRequest({
-  userId,
-  originalClientMessage,
-  attachments = [],
-}) {
+async function syncProjectRecord(updatedProject) {
+  if (!adapters.projects?.update) return
+  try {
+    await adapters.projects.update(updatedProject)
+  } catch (err) {
+    if (err?.status !== 404) {
+      throw err
+    }
+  }
+}
+
+function upsertCachedProject(userId, updatedProject) {
+  if (!userId || !updatedProject?.projectId) return
+  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
+  const list = Array.isArray(stored)
+    ? stored.filter((project) => project.userId === userId)
+    : []
+  const exists = list.some((p) => p.projectId === updatedProject.projectId)
+  const next = exists
+    ? list.map((p) => (p.projectId === updatedProject.projectId ? updatedProject : p))
+    : [updatedProject, ...list]
+  persistUserProjects(userId, next)
+}
+
+export async function cancelActiveAiJob(jobId) {
+  if (!jobId || !adapters.aiAgent?.cancelJob) return null
+  return adapters.aiAgent.cancelJob(jobId)
+}
+
+export async function createProjectRequest(
+  {
+    userId,
+    originalClientMessage,
+    attachments = [],
+  },
+  { onProgress = null, onError = null, signal = null } = {}
+) {
   const trimmed = originalClientMessage?.trim()
   if (!userId) {
     throw new Error('You must be signed in to submit a request.')
@@ -236,17 +298,34 @@ export async function createProjectRequest({
     record = await adapters.projects.create(record)
   }
 
+  let latestRecord = record
   if (adapters.aiAgent?.analyzeRequest) {
-    const aiResult = await adapters.aiAgent.analyzeRequest(record)
+    const aiResult = await adapters.aiAgent.analyzeRequest(record, {
+      resolveOnStage: 'new_request',
+      signal,
+      onError,
+      onProgress: (partialProject, jobMeta) => {
+        if (!partialProject) {
+          onProgress?.(null, jobMeta)
+          return
+        }
+        latestRecord = {
+          ...latestRecord,
+          ...partialProject,
+          updatedAt: partialProject.updatedAt || new Date().toISOString(),
+        }
+        upsertCachedProject(userId, latestRecord)
+        onProgress?.(latestRecord, jobMeta)
+      },
+    })
     record = {
-      ...record,
+      ...latestRecord,
       ...aiResult,
-      updatedAt: new Date().toISOString(),
+      updatedAt: aiResult?.updatedAt || new Date().toISOString(),
     }
   }
 
-  const existing = await fetchUserProjects(userId)
-  persistUserProjects(userId, [record, ...existing])
+  upsertCachedProject(userId, record)
   return record
 }
 
@@ -264,8 +343,218 @@ export async function runProjectAnalysis(userId, project) {
     updatedAt: new Date().toISOString(),
   }
 
-  if (adapters.projects?.update) {
-    await adapters.projects.update(updatedProject)
+  await syncProjectRecord(updatedProject)
+
+  const existing = await fetchUserProjects(userId)
+  persistUserProjects(
+    userId,
+    existing.map((p) =>
+      p.projectId === updatedProject.projectId ? updatedProject : p
+    )
+  )
+  return updatedProject
+}
+
+async function getProjectsForMutation(userId) {
+  const cached = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [])
+  if (Array.isArray(cached) && cached.length > 0) {
+    return cached.filter((project) => project.userId === userId)
+  }
+  return fetchUserProjects(userId)
+}
+
+export async function toggleProjectChecklistItem(
+  userId,
+  projectId,
+  itemId,
+  field = 'completed'
+) {
+  let existing = await getProjectsForMutation(userId)
+  let targetProject = existing.find(
+    (project) => project.projectId === projectId && project.userId === userId
+  )
+  if (!targetProject) {
+    existing = await fetchUserProjects(userId)
+    targetProject = existing.find(
+      (project) => project.projectId === projectId && project.userId === userId
+    )
+  }
+  if (!targetProject) {
+    throw new Error('Project not found for this user.')
+  }
+
+  const targetItem = targetProject.questionsAndChecklist.deliverablesChecklist.find(
+    (item) => item.id === itemId
+  )
+  if (!targetItem) {
+    throw new Error('Checklist item not found.')
+  }
+
+  const nextCompleted =
+    field === 'clientConfirmed'
+      ? Boolean(targetItem.completed)
+      : !targetItem.completed
+  const nextClientConfirmed =
+    field === 'clientConfirmed'
+      ? !targetItem.clientConfirmed
+      : Boolean(targetItem.clientConfirmed)
+
+  let updatedProject = null
+  const nextProjects = existing.map((project) => {
+    if (project.projectId !== projectId || project.userId !== userId) {
+      return project
+    }
+
+    const nextChecklist = project.questionsAndChecklist.deliverablesChecklist.map(
+      (item) =>
+        item.id === itemId
+          ? {
+              ...item,
+              completed: nextCompleted,
+              freelancerCompleted: nextCompleted,
+              clientConfirmed: nextClientConfirmed,
+              origin: nextClientConfirmed ? 'client_confirmed' : item.origin,
+            }
+          : item
+    )
+
+    updatedProject = {
+      ...project,
+      updatedAt: new Date().toISOString(),
+      questionsAndChecklist: {
+        ...project.questionsAndChecklist,
+        deliverablesChecklist: nextChecklist,
+        completionStatus: computeCompletionStatus(nextChecklist),
+      },
+    }
+    return updatedProject
+  })
+
+  if (adapters.aiAgent?.updateDeliverableStatus) {
+    try {
+      await adapters.aiAgent.updateDeliverableStatus({
+        projectId,
+        deliverableId: itemId,
+        clientConfirmed: nextClientConfirmed,
+        freelancerCompleted: nextCompleted,
+      })
+    } catch (err) {
+      if (err?.status === 404 && adapters.aiAgent?.saveChecklist && updatedProject) {
+        await adapters.aiAgent.saveChecklist(
+          projectId,
+          updatedProject.questionsAndChecklist.deliverablesChecklist
+        )
+      } else if (err?.status !== 404) {
+        throw err
+      }
+    }
+  }
+
+  await syncProjectRecord(updatedProject)
+
+  persistUserProjects(userId, nextProjects)
+  return updatedProject
+}
+
+export async function sendProjectFollowUp(
+  userId,
+  project,
+  followUpMessage,
+  { onProgress = null, onError = null, signal = null } = {}
+) {
+  const trimmed = followUpMessage?.trim()
+  if (!trimmed) {
+    throw new Error('Please enter a follow-up client message.')
+  }
+  if (!adapters.aiAgent?.sendFollowUp) {
+    throw new Error('Backend follow-up AI adapter is not configured.')
+  }
+
+  let latestRecord = project
+  const aiResult = await adapters.aiAgent.sendFollowUp(project, trimmed, {
+    resolveOnStage: 'new_request',
+    signal,
+    onError,
+    onProgress: (partialProject, jobMeta) => {
+      if (!partialProject) {
+        onProgress?.(null, jobMeta)
+        return
+      }
+      latestRecord = {
+        ...latestRecord,
+        ...partialProject,
+        updatedAt: partialProject.updatedAt || new Date().toISOString(),
+      }
+      upsertCachedProject(userId, latestRecord)
+      onProgress?.(latestRecord, jobMeta)
+    },
+  })
+  const updatedProject = {
+    ...latestRecord,
+    ...aiResult,
+    updatedAt: aiResult.updatedAt || new Date().toISOString(),
+  }
+
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export async function loadMoreProjectDesigns(
+  userId,
+  project,
+  count = 5,
+  { onProgress = null, onError = null, signal = null } = {}
+) {
+  if (!adapters.aiAgent?.showMoreDesigns) {
+    throw new Error('Show More Designs AI adapter is not configured.')
+  }
+
+  let latestRecord = project
+  const result = await adapters.aiAgent.showMoreDesigns(
+    project.projectId,
+    count,
+    {
+      resolveOnStage: 'visual_specs',
+      signal,
+      onError,
+      onProgress: (partialDesign, jobMeta) => {
+        if (!partialDesign?.visualResources) {
+          onProgress?.(null, jobMeta)
+          return
+        }
+        latestRecord = {
+          ...latestRecord,
+          updatedAt: new Date().toISOString(),
+          visualResources: partialDesign.visualResources,
+        }
+        upsertCachedProject(userId, latestRecord)
+        onProgress?.(latestRecord, jobMeta)
+      },
+    }
+  )
+  const updatedProject = {
+    ...latestRecord,
+    updatedAt: new Date().toISOString(),
+    visualResources: result.visualResources,
+  }
+
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export async function performDesignConceptAction(userId, project, actionPayload) {
+  if (!adapters.aiAgent?.designConceptAction) {
+    throw new Error('Design action AI adapter is not configured.')
+  }
+
+  const result = await adapters.aiAgent.designConceptAction({
+    project_id: project.projectId,
+    ...actionPayload,
+  })
+  const updatedProject = {
+    ...project,
+    updatedAt: new Date().toISOString(),
+    visualResources: result.visualResources,
   }
 
   const existing = await fetchUserProjects(userId)
@@ -278,20 +567,110 @@ export async function runProjectAnalysis(userId, project) {
   return updatedProject
 }
 
-export async function toggleProjectChecklistItem(userId, projectId, itemId) {
-  const existing = await fetchUserProjects(userId)
+export async function submitProjectClarifications(
+  userId,
+  project,
+  answers,
+  reanalyze = true,
+  { onProgress = null, onError = null, signal = null } = {}
+) {
+  if (!adapters.aiAgent?.submitClarifications) {
+    throw new Error('Clarifications AI adapter is not configured.')
+  }
+
+  let latestRecord = project
+  const result = await adapters.aiAgent.submitClarifications(
+    {
+      projectId: project.projectId,
+      userId,
+      answers,
+      reanalyze,
+    },
+    {
+      resolveOnStage: reanalyze ? 'new_request' : null,
+      signal,
+      onError,
+      onProgress: (partialRes, jobMeta) => {
+        if (!partialRes?.updatedProject) {
+          onProgress?.(null, jobMeta)
+          return
+        }
+        latestRecord = {
+          ...latestRecord,
+          ...partialRes.updatedProject,
+          updatedAt:
+            partialRes.updatedProject.updatedAt || new Date().toISOString(),
+        }
+        upsertCachedProject(userId, latestRecord)
+        onProgress?.(latestRecord, jobMeta)
+      },
+    }
+  )
+
+  if (!result?.updatedProject) {
+    return latestRecord
+  }
+
+  const updatedProject = {
+    ...latestRecord,
+    ...result.updatedProject,
+    updatedAt: result.updatedProject.updatedAt || new Date().toISOString(),
+  }
+
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export async function retryProjectDesignImage(userId, project, conceptId) {
+  if (!adapters.aiAgent?.retryDesignImage) {
+    throw new Error('Retry image service is not configured.')
+  }
+  const result = await adapters.aiAgent.retryDesignImage(project.projectId, conceptId)
+  const updatedProject = {
+    ...project,
+    updatedAt: new Date().toISOString(),
+    visualResources: result.visualResources,
+  }
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export async function addProjectChecklistItem(
+  userId,
+  projectId,
+  { title, description = '' }
+) {
+  const cleanedTitle = title?.trim()
+  if (!cleanedTitle) {
+    throw new Error('Enter a deliverable title first.')
+  }
+  let existing = await getProjectsForMutation(userId)
+  if (!existing.some((p) => p.projectId === projectId && p.userId === userId)) {
+    existing = await fetchUserProjects(userId)
+  }
   let updatedProject = null
+  let nextChecklistForBackend = null
 
   const nextProjects = existing.map((project) => {
     if (project.projectId !== projectId || project.userId !== userId) {
       return project
     }
-
-    const nextChecklist = project.questionsAndChecklist.deliverablesChecklist.map(
-      (item) =>
-        item.id === itemId ? { ...item, completed: !item.completed } : item
-    )
-
+    const newItem = {
+      id: `custom_${Date.now()}`,
+      title: cleanedTitle,
+      text: cleanedTitle,
+      description: description.trim(),
+      category: 'custom',
+      clientConfirmed: false,
+      freelancerCompleted: false,
+      completed: false,
+      origin: 'user_custom',
+    }
+    const nextChecklist = [
+      ...(project.questionsAndChecklist?.deliverablesChecklist || []),
+      newItem,
+    ]
+    nextChecklistForBackend = nextChecklist
     updatedProject = {
       ...project,
       updatedAt: new Date().toISOString(),
@@ -307,13 +686,91 @@ export async function toggleProjectChecklistItem(userId, projectId, itemId) {
   if (!updatedProject) {
     throw new Error('Project not found for this user.')
   }
-
-  if (adapters.projects?.update) {
-    await adapters.projects.update(updatedProject)
+  if (adapters.aiAgent?.saveChecklist && nextChecklistForBackend) {
+    await adapters.aiAgent.saveChecklist(projectId, nextChecklistForBackend)
   }
-
   persistUserProjects(userId, nextProjects)
   return updatedProject
+}
+
+export async function exportDesignConceptBundle(projectId, conceptId) {
+  if (!adapters.aiAgent?.exportDesignConcept) {
+    throw new Error('Design export adapter is not configured.')
+  }
+  return adapters.aiAgent.exportDesignConcept(projectId, conceptId)
+}
+
+export async function fetchProjectVersionHistory(projectId) {
+  if (!adapters.aiAgent?.getProjectHistory) {
+    return null
+  }
+  return adapters.aiAgent.getProjectHistory(projectId)
+}
+
+export async function fetchProjectReportVersion(
+  projectId,
+  version,
+  existingProject = {}
+) {
+  if (!adapters.aiAgent?.getReportVersion) {
+    return null
+  }
+  return adapters.aiAgent.getReportVersion(projectId, version, existingProject)
+}
+
+export async function reanalyzeUserProject(
+  userId,
+  project,
+  { onProgress = null, onError = null, signal = null } = {}
+) {
+  if (!adapters.aiAgent?.reanalyzeProject) {
+    throw new Error('Full project re-analysis service is not configured.')
+  }
+  let latestRecord = project
+  const aiResult = await adapters.aiAgent.reanalyzeProject(project, {
+    preserveUserEdits: true,
+    generateImages: true,
+    resolveOnStage: 'new_request',
+    signal,
+    onError,
+    onProgress: (partialProject, jobMeta) => {
+      if (!partialProject) {
+        onProgress?.(null, jobMeta)
+        return
+      }
+      latestRecord = {
+        ...latestRecord,
+        ...partialProject,
+        updatedAt: partialProject.updatedAt || new Date().toISOString(),
+      }
+      upsertCachedProject(userId, latestRecord)
+      onProgress?.(latestRecord, jobMeta)
+    },
+  })
+  const updatedProject = {
+    ...latestRecord,
+    ...aiResult,
+    updatedAt: aiResult.updatedAt || new Date().toISOString(),
+  }
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export async function refreshProjectSection(userId, project, section) {
+  if (!adapters.aiAgent?.refreshSection) {
+    throw new Error('Section refresh service is not configured.')
+  }
+  const updatedProject = await adapters.aiAgent.refreshSection(project, section, {
+    preserveUserEdits: true,
+    generateImages: section === 'visual_resources',
+  })
+  const merged = {
+    ...project,
+    ...updatedProject,
+    updatedAt: updatedProject.updatedAt || new Date().toISOString(),
+  }
+  upsertCachedProject(userId, merged)
+  return merged
 }
 
 export async function saveProjectBriefUpdates(
@@ -322,7 +779,10 @@ export async function saveProjectBriefUpdates(
   nextBrief,
   markCompleted = true
 ) {
-  const existing = await fetchUserProjects(userId)
+  let existing = await getProjectsForMutation(userId)
+  if (!existing.some((p) => p.projectId === projectId && p.userId === userId)) {
+    existing = await fetchUserProjects(userId)
+  }
   let updatedProject = null
 
   const nextProjects = existing.map((project) => {
@@ -338,7 +798,6 @@ export async function saveProjectBriefUpdates(
       projectTitle: nextTitle,
       updatedAt: new Date().toISOString(),
       status: markCompleted ? 'Completed' : project.status,
-      versionNumber: (project.versionNumber || 1) + 1,
       projectBrief: nextBrief,
     }
     return updatedProject
@@ -348,9 +807,17 @@ export async function saveProjectBriefUpdates(
     throw new Error('Project not found for this user.')
   }
 
-  if (adapters.projects?.update) {
-    await adapters.projects.update(updatedProject)
+  if (adapters.projects?.saveBrief) {
+    try {
+      await adapters.projects.saveBrief(projectId, nextBrief)
+    } catch (err) {
+      if (err?.status !== 404) {
+        throw err
+      }
+    }
   }
+
+  await syncProjectRecord(updatedProject)
 
   persistUserProjects(userId, nextProjects)
   return updatedProject

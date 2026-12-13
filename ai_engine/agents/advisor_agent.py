@@ -21,18 +21,16 @@ from ai_engine.schemas import (
     PriorityLevel,
 )
 
-_SYSTEM_PROMPT = """You are a senior freelance project strategist advising a freelancer.
-Using the client's messages and detected gaps, generate:
-1. clarification_questions: Clear, polite, specific questions the freelancer can send
-   directly to the client to resolve missing details, vague words, or contradictions.
-   - Ask about concrete unknowns relevant to THIS project (not generic filler).
-   - Link matching requirement IDs when provided (or [] if none match).
-2. freelancer_suggestions: Practical, project-specific advice for the freelancer
-   (such as scope boundaries, phased milestones, technical/CMS choices, pricing risks).
-   - Tailor every suggestion directly to THIS project's domain and gaps.
-   - Never pretend the client already confirmed your suggestion.
+_SYSTEM_PROMPT = """You are a senior freelance project strategist.
+Rules:
+1. clarification_questions: 3-4 short, direct questions (<14 words each) strictly about
+   MISSING or UNCLEAR details relevant to THIS project.
+   - NEVER ask a question whose answer is already stated in the client's message.
+   - Keep why_it_matters ultra-brief (<6 words) and link matching requirement IDs or [].
+2. freelancer_suggestions: 2-3 crisp, project-specific practical recommendations.
+   - Keep recommendation (<12 words) and rationale (<6 words) concise; never invent client confirmations.
 
-Return valid JSON matching the schema. Keep every entry concise and actionable."""
+Return valid JSON matching the schema."""
 
 
 class AdvisorResult(BaseModel):
@@ -43,31 +41,33 @@ class AdvisorResult(BaseModel):
 
 
 class _LLMQuestionDraft(BaseModel):
-    target_area: str = Field(
-        ...,
-        description="One of: features, budget, timeline, constraints, content, responsibilities, design, contradiction",
-    )
-    question: str = Field(..., description="Polite direct question ready to send to the client")
-    why_it_matters: str = Field(..., description="Short 1-sentence reason why this answer is needed")
-    priority: PriorityLevel = Field(..., description="high, medium, or low")
-    linked_requirement_ids: list[str] = Field(
-        ..., description="Relevant requirement IDs from context, or []"
-    )
+    target_area: str
+    question: str
+    why_it_matters: str
+    priority: PriorityLevel
+    linked_requirement_ids: list[str]
 
 
 class _LLMSuggestionDraft(BaseModel):
-    category: str = Field(
-        ...,
-        description="One of: scope_protection, architecture, milestone_plan, pricing_strategy, risk_mitigation",
-    )
-    title: str = Field(..., description="Short 3-7 word tactical suggestion title")
-    recommendation: str = Field(..., description="Specific actionable recommendation for this project")
-    rationale: str = Field(..., description="Short 1-sentence explanation tied to this client brief")
+    category: str
+    title: str
+    recommendation: str
+    rationale: str
 
 
 class _LLMAdvisorDraft(BaseModel):
     clarification_questions: list[_LLMQuestionDraft] = Field(..., min_length=1)
     freelancer_suggestions: list[_LLMSuggestionDraft] = Field(..., min_length=1)
+
+
+class _LLMLiveQuestionDraft(BaseModel):
+    target_area: str
+    question: str
+    priority: PriorityLevel
+
+
+class _LLMLiveAdvisorDraft(BaseModel):
+    questions: list[_LLMLiveQuestionDraft] = Field(..., min_length=1)
 
 
 def _format_advisor_prompt(
@@ -117,16 +117,29 @@ def _format_advisor_prompt(
 def _finalize_questions(
     draft_questions: list[_LLMQuestionDraft],
     valid_requirement_ids: set[str],
+    *,
+    clear_dimensions: set[str] | None = None,
+    contradiction_topics: set[str] | None = None,
 ) -> list[ClarificationQuestion]:
-    """Deduplicate questions, validate linked requirement IDs, and tag AI origin."""
+    """Deduplicate questions, drop questions for already-confirmed areas, and tag origin."""
     questions: list[ClarificationQuestion] = []
     seen_questions: set[str] = set()
+    confirmed_areas = clear_dimensions or set()
+    conflicts = contradiction_topics or set()
 
     for item in draft_questions:
         question_text = item.question.strip()
         why_matters = item.why_it_matters.strip()
-        target_area = item.target_area.strip() or "general"
+        target_area = item.target_area.strip().lower() or "general"
         if not question_text or not why_matters:
+            continue
+
+        if (
+            target_area in confirmed_areas
+            and target_area != "contradiction"
+            and target_area not in conflicts
+        ):
+            # Never re-ask questions for dimensions clearly specified by the client.
             continue
 
         norm_key = " ".join(question_text.split()).lower()
@@ -211,21 +224,77 @@ class AdvisorAgent:
             normalized_messages, extraction=extraction, ambiguity=ambiguity
         )
 
-        draft = self.model_client.generate_structured(
-            system_prompt=_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            response_model=_LLMAdvisorDraft,
-            temperature=self.model_client.config.advisor_temperature,
-            think=think,
-        )
+        if self.model_client.is_live_ollama_client():
+            live_system = (
+                "Write 3 short clarification questions (<13 words each) strictly about missing or unclear project details. "
+                "Never ask questions already answered in client message. Compact JSON only."
+            )
+            live_draft = self.model_client.generate_structured(
+                system_prompt=live_system,
+                user_prompt=user_prompt,
+                response_model=_LLMLiveAdvisorDraft,
+                temperature=self.model_client.config.advisor_temperature,
+                think=think,
+                num_predict=450,
+            )
+            derived_tips = [
+                _LLMSuggestionDraft(
+                    category="scope_protection",
+                    title="Confirm Ambiguous & Missing Scope Before Pricing",
+                    recommendation="Review open clarification answers before locking fixed milestones.",
+                    rationale="Prevents unpriced scope expansion.",
+                )
+            ]
+            draft = _LLMAdvisorDraft(
+                clarification_questions=[
+                    _LLMQuestionDraft(
+                        target_area=q.target_area,
+                        question=q.question,
+                        why_it_matters="Clarifies project scope and delivery expectations.",
+                        priority=q.priority,
+                        linked_requirement_ids=[],
+                    )
+                    for q in live_draft.questions
+                ],
+                freelancer_suggestions=derived_tips,
+            )
+        else:
+            draft = self.model_client.generate_structured(
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                response_model=_LLMAdvisorDraft,
+                temperature=self.model_client.config.advisor_temperature,
+                think=think,
+                num_predict=700,
+            )
 
         valid_req_ids = (
             {req.id for req in extraction.requirements} if extraction else set()
         )
+        clear_dims = (
+            {
+                d.dimension
+                for d in extraction.clarity.dimensions
+                if d.score >= 70 and d.confirmed_facts and d.dimension != "features"
+            }
+            if extraction
+            else set()
+        )
+        conflict_topics = (
+            {c.topic.strip().lower() for c in ambiguity.contradictions}
+            if ambiguity
+            else set()
+        )
+        final_questions = _finalize_questions(
+            draft.clarification_questions,
+            valid_req_ids,
+            clear_dimensions=clear_dims,
+            contradiction_topics=conflict_topics,
+        )
+        if not final_questions and draft.clarification_questions:
+            final_questions = _finalize_questions(draft.clarification_questions, valid_req_ids)
         return AdvisorResult(
-            clarification_questions=_finalize_questions(
-                draft.clarification_questions, valid_req_ids
-            ),
+            clarification_questions=final_questions,
             freelancer_suggestions=_finalize_suggestions(draft.freelancer_suggestions),
         )
 

@@ -1,10 +1,45 @@
-import { CheckIcon, PaperclipIcon } from '../components/icons/Icons'
+import { SectionRefreshControl } from '../components/common/SectionRefreshControl'
+import { CheckIcon, PaperclipIcon, RefreshIcon } from '../components/icons/Icons'
 import { WorkflowFooter } from '../components/layout/WorkflowFooter'
 
 function EmptyState({ message }) {
   return (
     <div className="rounded-xl border border-dashed border-line-strong bg-cream-elevated/70 px-4 py-5 text-center text-xs leading-relaxed text-ink-muted sm:text-sm">
       {message}
+    </div>
+  )
+}
+
+function RequirementCard({ item, className = '' }) {
+  if (typeof item === 'string') {
+    return (
+      <div className={`rounded-lg border border-line bg-offwhite p-3 text-xs leading-relaxed text-ink sm:text-sm ${className}`}>
+        {item}
+      </div>
+    )
+  }
+  const title = item?.title || ''
+  const description = item?.description || item?.detail || ''
+  const quotes = Array.isArray(item?.evidence) ? item.evidence : []
+  const fallbackText = item?.text || item?.label || ''
+
+  return (
+    <div className={`rounded-lg border border-line bg-offwhite p-3 text-xs leading-relaxed text-ink sm:text-sm ${className}`}>
+      {title ? (
+        <>
+          <p className="font-medium text-ink">{title}</p>
+          {description && (
+            <p className="mt-0.5 text-xs text-ink-muted">{description}</p>
+          )}
+        </>
+      ) : (
+        <p>{fallbackText}</p>
+      )}
+      {quotes.length > 0 && (
+        <p className="mt-1.5 rounded-md border border-line/70 bg-champagne/40 px-2 py-1 text-[11px] text-ink-muted italic">
+          Evidence: &ldquo;{quotes.join('"; "')}&rdquo;
+        </p>
+      )}
     </div>
   )
 }
@@ -20,7 +55,14 @@ function renderItemText(item) {
 export function NewRequestPage({
   project,
   isAnalyzing = false,
+  jobProgress = null,
   analysisError = '',
+  isReanalyzingProject = false,
+  reanalyzeError = '',
+  onReanalyzeProject,
+  refreshingSections = {},
+  sectionErrors = {},
+  onRefreshSection,
   onPrevious,
   onNext,
   onGoToDashboard,
@@ -56,17 +98,70 @@ export function NewRequestPage({
   const confirmed = analysis.confirmedInformation || []
   const unclear = analysis.unclearInformation || []
   const missing = analysis.missingInformation || []
+  const comparison = project.aiMeta?.comparison
+  const isRefining =
+    (jobProgress?.status === 'queued' || jobProgress?.status === 'running') &&
+    Array.isArray(jobProgress?.pendingPages) &&
+    jobProgress.pendingPages.length > 0
 
   return (
     <div className="flex flex-1 flex-col">
-      <header className="mb-6">
-        <p className="text-xs font-medium tracking-[0.14em] text-burgundy uppercase">
-          NEW INTAKE
-        </p>
-        <h1 className="mt-1.5 font-display text-3xl font-semibold tracking-[-0.02em] text-ink sm:text-4xl">
-          New Request
-        </h1>
+      <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium tracking-[0.14em] text-burgundy uppercase">
+            NEW INTAKE
+          </p>
+          <h1 className="mt-1.5 font-display text-3xl font-semibold tracking-[-0.02em] text-ink sm:text-4xl">
+            {project.projectTitle || 'New Request'}
+          </h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isRefining && (
+            <span
+              role="status"
+              className="rounded-full border border-burgundy-border bg-burgundy-soft px-3.5 py-1 text-xs font-medium text-burgundy"
+            >
+              Refining downstream details...
+            </span>
+          )}
+          {onReanalyzeProject && (
+            <button
+              type="button"
+              disabled={isReanalyzingProject || isAnalyzing}
+              onClick={onReanalyzeProject}
+              className="inline-flex items-center gap-2 rounded-full border border-burgundy-border bg-burgundy-soft px-4 py-2 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              <RefreshIcon
+                className={`h-3.5 w-3.5 ${isReanalyzingProject ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {isReanalyzingProject
+                  ? 'Re-analysing Project...'
+                  : 'Re-analyse Entire Project'}
+              </span>
+            </button>
+          )}
+        </div>
       </header>
+
+      {reanalyzeError && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-burgundy-border bg-burgundy-soft px-4 py-2.5 text-xs text-burgundy"
+        >
+          <span>{reanalyzeError}</span>
+          {onReanalyzeProject && (
+            <button
+              type="button"
+              disabled={isReanalyzingProject}
+              onClick={onReanalyzeProject}
+              className="font-semibold underline underline-offset-2"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 space-y-6">
         {/* Submitted Original Client Message */}
@@ -94,11 +189,22 @@ export function NewRequestPage({
           </p>
         </section>
 
-        {/* AI Analysis */}
+        {/* Requirement Summary */}
         <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-7">
-          <h2 className="border-b border-line pb-3 font-serif text-2xl font-medium text-ink">
-            AI Analysis
-          </h2>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3">
+            <h2 className="font-serif text-2xl font-medium text-ink">
+              Requirement Summary
+            </h2>
+            <SectionRefreshControl
+              section="summary"
+              label="Requirement Summary"
+              lastUpdated={project.sectionTimestamps?.summary || project.updatedAt}
+              isRefreshing={Boolean(refreshingSections.summary)}
+              disabled={isReanalyzingProject || isAnalyzing}
+              error={sectionErrors.summary || ''}
+              onRefresh={onRefreshSection}
+            />
+          </div>
 
           <div className="mt-4">
             {isAnalyzing ? (
@@ -142,16 +248,29 @@ export function NewRequestPage({
                 )}
               </div>
             ) : (
-              <EmptyState message="No AI analysis available yet." />
+              <EmptyState message="No requirement summary available yet." />
             )}
           </div>
         </section>
 
-        {/* Smart Classification: Exactly Confirmed, Unclear, Missing */}
+        {/* Classification: Confirmed, Unclear, Missing */}
         <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-7">
-          <h2 className="border-b border-line pb-3 font-serif text-2xl font-medium text-ink">
-            Smart Classification
-          </h2>
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3">
+            <h2 className="font-serif text-2xl font-medium text-ink">
+              Requirement Classification
+            </h2>
+            <SectionRefreshControl
+              section="classification"
+              label="Requirement Classification"
+              lastUpdated={
+                project.sectionTimestamps?.classification || project.updatedAt
+              }
+              isRefreshing={Boolean(refreshingSections.classification)}
+              disabled={isReanalyzingProject || isAnalyzing}
+              error={sectionErrors.classification || ''}
+              onRefresh={onRefreshSection}
+            />
+          </div>
 
           <div className="mt-5 grid gap-5 lg:grid-cols-3">
             {/* 1. Confirmed Information */}
@@ -171,15 +290,10 @@ export function NewRequestPage({
               <div className="mt-3 space-y-2.5">
                 {confirmed.length > 0 ? (
                   confirmed.map((item, idx) => (
-                    <div
-                      key={item.id || idx}
-                      className="rounded-lg border border-line bg-offwhite p-3 text-xs leading-relaxed text-ink sm:text-sm"
-                    >
-                      {renderItemText(item)}
-                    </div>
+                    <RequirementCard key={item.id || idx} item={item} />
                   ))
                 ) : (
-                  <EmptyState message="No confirmed information available yet." />
+                  <EmptyState message="No confirmed requirements yet." />
                 )}
               </div>
             </div>
@@ -201,15 +315,14 @@ export function NewRequestPage({
               <div className="mt-3 space-y-2.5">
                 {unclear.length > 0 ? (
                   unclear.map((item, idx) => (
-                    <div
+                    <RequirementCard
                       key={item.id || idx}
-                      className="rounded-lg border border-burgundy-border/60 bg-offwhite p-3 text-xs leading-relaxed text-ink sm:text-sm"
-                    >
-                      {renderItemText(item)}
-                    </div>
+                      item={item}
+                      className="border-burgundy-border/60"
+                    />
                   ))
                 ) : (
-                  <EmptyState message="No unclear information available yet." />
+                  <EmptyState message="No unclear requirements yet." />
                 )}
               </div>
             </div>
@@ -231,20 +344,53 @@ export function NewRequestPage({
               <div className="mt-3 space-y-2.5">
                 {missing.length > 0 ? (
                   missing.map((item, idx) => (
-                    <div
+                    <RequirementCard
                       key={item.id || idx}
-                      className="rounded-lg border border-line bg-offwhite p-3 text-xs leading-relaxed text-ink-muted sm:text-sm"
-                    >
-                      {renderItemText(item)}
-                    </div>
+                      item={item}
+                      className="text-ink-muted"
+                    />
                   ))
                 ) : (
-                  <EmptyState message="No missing information available yet." />
+                  <EmptyState message="No missing information detected." />
                 )}
               </div>
             </div>
           </div>
         </section>
+
+        {comparison?.has_previous_analysis && (
+          <section className="rounded-2xl border border-burgundy-border/70 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-7">
+            <h2 className="border-b border-line pb-3 font-serif text-2xl font-medium text-ink">
+              Version &amp; Scope Comparison (v{project.versionNumber || 1}.0)
+            </h2>
+            <div className="mt-4 space-y-2.5 text-sm text-ink">
+              {typeof comparison.clarity_score_before === 'number' &&
+                typeof comparison.clarity_score_after === 'number' && (
+                  <p className="font-medium text-burgundy">
+                    Clarity Score Change: {comparison.clarity_score_before}% →{' '}
+                    {comparison.clarity_score_after}% (
+                    {comparison.clarity_score_delta >= 0 ? '+' : ''}
+                    {comparison.clarity_score_delta}%)
+                  </p>
+                )}
+              {Array.isArray(comparison.added_requirements) &&
+                comparison.added_requirements.length > 0 && (
+                  <p>
+                    <strong>Added Requirements:</strong>{' '}
+                    {comparison.added_requirements.join(', ')}
+                  </p>
+                )}
+              {Array.isArray(comparison.resolved_unclear_items) &&
+                comparison.resolved_unclear_items.length > 0 && (
+                  <p>
+                    <strong>Resolved Unclear Items:</strong>{' '}
+                    {comparison.resolved_unclear_items.join(', ')}
+                  </p>
+                )}
+            </div>
+          </section>
+        )}
+
       </div>
 
       <WorkflowFooter

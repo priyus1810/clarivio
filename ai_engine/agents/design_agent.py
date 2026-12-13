@@ -10,14 +10,29 @@ Supports:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ai_engine.agents._common import format_messages_block, normalize_client_messages
 from ai_engine.agents.requirement_extractor import RequirementExtractionResult
+from ai_engine.curated_designs import (
+    _build_preview_spec,
+    _LAYOUT_PRESETS,
+    _rank_presets_for_message,
+    attach_curated_templates,
+    build_more_curated_concepts,
+    detect_client_color_hints,
+    detect_website_category,
+    extract_requested_sections,
+    preset_for_role,
+    resolve_template_key,
+)
 from ai_engine.model import OllamaModelClient
 from ai_engine.schemas import (
     ClientMessage,
@@ -36,77 +51,91 @@ from ai_engine.schemas import (
 
 _STRATEGY_SYSTEM_PROMPT = """You are a senior UI/UX strategist creating a tailored web design direction.
 Base your strategy strictly on the client's industry, audience, and requested features.
-Every field is an AI design recommendation (never claim the client chose colors/fonts unless stated).
+Never claim the client chose colors or fonts unless explicitly stated.
 
 Rules:
-1. intelligence: Identify the specific website_type, primary_purpose, target_audience,
-   and 3-5 key_user_actions tailored to this business.
-2. recommendations: Recommend:
-   - layout_structure: 4-6 ordered page sections suited to the user's goal.
-   - color_palette: Valid 6-digit hex codes (#RRGGBB) with strong contrast and mood_explanation.
-   - typography: Google-font-style heading_font + body_font pairing and pairing_rationale.
-   - visual_style_direction: Concise 1-sentence visual direction.
-   - ui_components_to_prioritize: 3-5 domain-specific UI components.
-Return valid JSON matching the schema. Keep explanations concise."""
-
-_CONCEPTS_SYSTEM_PROMPT = """You are a senior brand and UI designer.
-Create genuinely distinct, project-specific visual design concepts tailored
-to this exact client project (never generic names like 'Concept 1' or 'Modern Template').
-
-Rules for EACH concept:
-1. name: Evocative 2-4 word theme name specific to this business niche.
-2. fit_reason: 1 concise sentence explaining why this concept fits THIS project's audience/goals.
-3. layout_blueprint: 4-5 ordered page section names tailored to this concept.
-4. color_palette: Distinct valid 6-digit hex codes (#RRGGBB) with readable background/text contrast.
-5. typography: Distinct heading_font and body_font pairing with brief pairing_rationale.
-6. style_tags: 3-4 descriptive tags.
-7. prompt_or_template_notes: 1-2 sentences a designer or image generator can immediately use.
-
-Make every concept clearly different in mood, palette, typography, and layout flow.
-Never repeat any previously generated concept names listed in the prompt.
+1. intelligence: Identify specific website_type (2-5 words), concise primary_purpose (<10 words),
+   target_audience (<8 words), and 3-4 short key_user_actions.
+2. recommendations: Keep every description crisp:
+   - layout_structure: 4-5 short section names.
+   - color_palette: Valid #RRGGBB hex codes with short mood_explanation (<8 words).
+   - typography: Clean heading_font + body_font pairing and brief pairing_rationale (<8 words).
+   - visual_style_direction: 1 short sentence (<14 words).
+   - ui_components_to_prioritize: 3-4 short UI component labels.
 Return valid JSON matching the schema."""
+
+_CONCEPTS_SYSTEM_PROMPT = """You are a senior brand and web UI designer.
+Create 5 distinct, project-specific website design concepts tailored to this client
+(never generic names like 'Concept 1' or literal props like 'Paper Stack' or 'Mono Block').
+
+Keep every string ultra-short (2-5 words max to stay fast):
+1. name: 2-3 word website UI theme name (e.g. 'Editorial Flagship', 'Bento Catalog').
+2. fit_reason: Under 7 words explaining fit.
+3. layout_blueprint: 3 real UI section names (e.g. 'Hero', 'Services Grid', 'CTA').
+4. color_palette: Valid #RRGGBB hex codes + 2-3 word mood_explanation.
+5. typography: Real web font pair + 2-3 word pairing_rationale.
+6. style_tags: 2 short UI style words.
+7. prompt_or_template_notes: 6-10 word website homepage UI scene with nav, hero, and cards.
+
+Make all 5 concepts distinct website layouts. Never repeat listed names. Return valid JSON."""
 
 _SHORT_HEX_RE = re.compile(r"^#?([0-9A-Fa-f]{3})$")
 _FULL_HEX_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
 
 
 class _LLMPaletteDraft(BaseModel):
-    primary_hex: str = Field(..., description="6-digit hex code like #1F4E79")
-    secondary_hex: str = Field(..., description="6-digit hex code like #F4F6F8")
-    accent_hex: str = Field(..., description="6-digit hex code like #E67E22")
-    background_hex: str = Field(..., description="6-digit hex code like #FFFFFF")
-    text_hex: str = Field(..., description="6-digit hex code like #1A1A1A")
-    mood_explanation: str = Field(..., description="Short 1-sentence color mood explanation")
+    primary_hex: str
+    secondary_hex: str
+    accent_hex: str
+    background_hex: str
+    text_hex: str
+    mood_explanation: str
 
 
 class _LLMTypographyDraft(BaseModel):
-    heading_font: str = Field(..., description="Heading font name")
-    body_font: str = Field(..., description="Body font name")
-    pairing_rationale: str = Field(..., description="Short 1-sentence reason why pairing works")
+    heading_font: str
+    body_font: str
+    pairing_rationale: str
 
 
 class _LLMDesignStrategyDraft(BaseModel):
-    website_type: str = Field(..., description="Specific website category for this project")
-    primary_purpose: str = Field(..., description="Main conversion or user goal")
-    target_audience: str = Field(..., description="Primary visitors/customers")
+    website_type: str
+    primary_purpose: str
+    target_audience: str
     key_user_actions: list[str] = Field(..., min_length=2)
     layout_structure: list[str] = Field(..., min_length=3)
     color_palette: _LLMPaletteDraft
     typography: _LLMTypographyDraft
-    visual_style_direction: str = Field(..., description="1-sentence style direction")
+    visual_style_direction: str
     ui_components_to_prioritize: list[str] = Field(..., min_length=2)
 
 
 class _LLMConceptDraft(BaseModel):
-    name: str = Field(..., description="Distinct 2-4 word theme name tailored to this niche")
-    fit_reason: str = Field(..., description="1 sentence explaining why it fits this client")
+    name: str
+    fit_reason: str
     layout_blueprint: list[str] = Field(..., min_length=3)
     color_palette: _LLMPaletteDraft
     typography: _LLMTypographyDraft
     style_tags: list[str] = Field(..., min_length=2)
-    prompt_or_template_notes: str = Field(
-        ..., description="Editable design brief notes for this concept"
-    )
+    prompt_or_template_notes: str
+
+
+class _LLMLiveConceptSpec(BaseModel):
+    name: str
+    screen_role: str
+    tagline: str
+
+
+class _LLMFastDesignDraft(BaseModel):
+    website_type: str
+    primary_purpose: str
+    target_audience: str
+    visual_style_direction: str
+    concepts: list[_LLMLiveConceptSpec] = Field(..., min_length=5, max_length=5)
+
+
+class _LLMLiveMoreConceptsDraft(BaseModel):
+    concepts: list[_LLMLiveConceptSpec] = Field(..., min_length=1)
 
 
 class _LLMConceptsBatchDraft(BaseModel):
@@ -174,12 +203,17 @@ def _build_strategy_prompt(
     messages: list[ClientMessage],
     extraction: RequirementExtractionResult | None,
 ) -> str:
-    parts = [format_messages_block(messages)]
+    client_text = " ".join(m.text.strip() for m in messages if m.sender == "client" and m.text.strip())
+    parts: list[str] = []
     if extraction is not None:
         parts.append(f"Project summary: {extraction.summary}")
         confirmed = [r.title for r in extraction.requirements if r.status == "confirmed"]
         if confirmed:
-            parts.append("Confirmed features: " + ", ".join(confirmed))
+            parts.append("Confirmed features: " + ", ".join(confirmed[:10]))
+        if client_text:
+            parts.append(f"Client brief excerpt: {client_text[:420]}")
+    else:
+        parts.append(format_messages_block(messages))
     parts.append(
         "Identify the website_type, primary_purpose, target_audience, key_user_actions, "
         "and recommend a tailored layout_structure, hex color_palette, typography, and UI components."
@@ -195,26 +229,29 @@ def _build_concepts_prompt(
     count: int = 5,
     existing_concepts: list[DesignConcept] | None = None,
 ) -> str:
+    client_text = " ".join(m.text.strip() for m in messages if m.sender == "client" and m.text.strip())
     lines = [
-        format_messages_block(messages),
+        f"Client focus: {client_text[:280]}" if client_text else format_messages_block(messages),
         f"Website type: {intelligence.website_type}",
         f"Primary purpose: {intelligence.primary_purpose}",
         f"Target audience: {intelligence.target_audience}",
-        f"Key user actions: {', '.join(intelligence.key_user_actions)}",
+        f"Key user actions: {', '.join(intelligence.key_user_actions[:4])}",
         f"Overall direction: {recommendations.visual_style_direction}",
     ]
     if existing_concepts:
         existing_summary = "\n".join(
-            f"- {c.name} (palette {c.color_palette.primary_hex}/{c.color_palette.accent_hex}, tags: {', '.join(c.style_tags)})"
+            f"- {c.name} [{c.layout_architecture or 'standard'}] "
+            f"({c.color_palette.primary_hex}/{c.color_palette.accent_hex}, "
+            f"tags: {', '.join(c.style_tags[:3])})"
             for c in existing_concepts
         )
         lines.append(
-            "Already generated concepts (DO NOT repeat these names, palettes, or themes):\n"
+            "Already generated concepts (DO NOT repeat these names, layouts, palettes, or themes):\n"
             + existing_summary
         )
     lines.append(
-        f"Generate exactly {count} brand-new, genuinely distinct, non-generic visual design "
-        "concepts tailored to this project."
+        f"Generate exactly {count} brand-new, genuinely distinct visual design "
+        "concepts tailored to this project with non-overlapping layout architectures."
     )
     return "\n\n".join(lines)
 
@@ -544,11 +581,291 @@ def export_design_concept(
     )
 
 
+_DESIGN_CACHE_LOCK = threading.Lock()
+_DESIGN_SUITE_CACHE: dict[str, DesignSuite] = {}
+_DESIGN_CACHE_MAX_ENTRIES = 64
+
+
+def _design_cache_key(
+    model_client: OllamaModelClient,
+    messages: list[ClientMessage],
+    extraction: RequirementExtractionResult | None,
+) -> str:
+    raw_client = getattr(model_client, "_client", None)
+    client_type = type(raw_client).__name__ if raw_client is not None else "none"
+    client_identity = (
+        f"ollama:{model_client.config.model_name}"
+        if client_type == "Client"
+        else f"client:{id(raw_client)}:{model_client.config.model_name}"
+    )
+    raw_msg = "|".join(f"{m.sender}:{m.text.strip()}" for m in messages)
+    ext_sig = (
+        "|".join(r.title for r in extraction.requirements if r.status == "confirmed")
+        if extraction is not None
+        else ""
+    )
+    digest = hashlib.sha256(f"{client_identity}||{raw_msg}||{ext_sig}".encode("utf-8")).hexdigest()
+    return digest
+
+
+def _enforce_concept_diversity(
+    concepts: list[DesignConcept],
+    *,
+    client_text: str,
+    intelligence: WebsiteDesignIntelligence,
+    seed_concepts: list[DesignConcept] | None = None,
+) -> list[DesignConcept]:
+    """Ensure concepts within a batch never collapse onto duplicate palettes/layouts."""
+    category = detect_website_category(client_text, intelligence)
+    ranked_pool = [
+        p for p, _s in _rank_presets_for_message(list(_LAYOUT_PRESETS), client_text, category)
+    ]
+
+    seen_palettes: set[tuple[str, str]] = {
+        (c.color_palette.primary_hex.upper(), c.color_palette.accent_hex.upper())
+        for c in (seed_concepts or [])
+    }
+    seen_fonts: set[tuple[str, str]] = {
+        (c.typography.heading_font.lower(), c.typography.body_font.lower())
+        for c in (seed_concepts or [])
+    }
+    seen_layouts: set[str] = {
+        tuple_sig
+        for c in (seed_concepts or [])
+        if (tuple_sig := " -> ".join(c.layout_blueprint).lower())
+    }
+
+    diversified: list[DesignConcept] = []
+    for idx, concept in enumerate(concepts):
+        pal_sig = (
+            concept.color_palette.primary_hex.upper(),
+            concept.color_palette.accent_hex.upper(),
+        )
+        font_sig = (
+            concept.typography.heading_font.lower(),
+            concept.typography.body_font.lower(),
+        )
+        layout_sig = " -> ".join(concept.layout_blueprint).lower()
+
+        preset = ranked_pool[(len(seed_concepts or []) + idx) % len(ranked_pool)]
+        updates: dict[str, Any] = {}
+
+        if pal_sig in seen_palettes:
+            alt = next(
+                (
+                    p
+                    for p in ranked_pool
+                    if (p.primary_hex.upper(), p.accent_hex.upper()) not in seen_palettes
+                ),
+                preset,
+            )
+            updates["color_palette"] = ColorPaletteRecommendation(
+                primary_hex=alt.primary_hex,
+                secondary_hex=alt.secondary_hex,
+                accent_hex=alt.accent_hex,
+                background_hex=alt.background_hex,
+                text_hex=alt.text_hex,
+                mood_explanation=alt.mood_explanation,
+            )
+            pal_sig = (alt.primary_hex.upper(), alt.accent_hex.upper())
+
+        if font_sig in seen_fonts:
+            alt_f = next(
+                (
+                    p
+                    for p in ranked_pool
+                    if (p.heading_font.lower(), p.body_font.lower()) not in seen_fonts
+                ),
+                preset,
+            )
+            updates["typography"] = TypographyRecommendation(
+                heading_font=alt_f.heading_font,
+                body_font=alt_f.body_font,
+                pairing_rationale=alt_f.pairing_rationale,
+            )
+            font_sig = (alt_f.heading_font.lower(), alt_f.body_font.lower())
+
+        if layout_sig in seen_layouts:
+            alt_l = next(
+                (
+                    p
+                    for p in ranked_pool
+                    if " -> ".join(p.layout_blueprint).lower() not in seen_layouts
+                ),
+                preset,
+            )
+            updates["layout_blueprint"] = list(alt_l.layout_blueprint)
+            layout_sig = " -> ".join(alt_l.layout_blueprint).lower()
+
+        seen_palettes.add(pal_sig)
+        seen_fonts.add(font_sig)
+        seen_layouts.add(layout_sig)
+
+        if updates:
+            updated_concept = concept.model_copy(update=updates)
+            snapshot = DesignConceptSpec(
+                name=updated_concept.name,
+                fit_reason=updated_concept.fit_reason,
+                layout_blueprint=list(updated_concept.layout_blueprint),
+                color_palette=updated_concept.color_palette.model_copy(deep=True),
+                typography=updated_concept.typography.model_copy(deep=True),
+                style_tags=list(updated_concept.style_tags),
+                prompt_or_template_notes=updated_concept.prompt_or_template_notes,
+            )
+            diversified.append(updated_concept.model_copy(update={"ai_generated_snapshot": snapshot}))
+        else:
+            diversified.append(concept)
+    return diversified
+
+
 class DesignAgent:
     """Generates website design intelligence, recommendations, initial 5+ concepts, and Show More."""
 
     def __init__(self, model_client: OllamaModelClient | None = None) -> None:
         self.model_client = model_client or OllamaModelClient()
+
+    def _build_live_concepts(
+        self,
+        *,
+        specs: list[_LLMLiveConceptSpec],
+        ranked_pool: list[Any],
+        category: Any,
+        client_text: str,
+        intelligence: WebsiteDesignIntelligence,
+        extraction: RequirementExtractionResult | None,
+        project_id: str | None,
+        report_version: int,
+        batch_number: int,
+        rank_offset: int,
+        seed_concepts: list[DesignConcept] | None,
+        color_hint: tuple[str, str, str, str, str] | None,
+    ) -> list[DesignConcept]:
+        """Materialize distinct project-specific DesignConcept objects from live Qwen specs."""
+        used_ids = {c.concept_id for c in (seed_concepts or [])}
+        used_names = {_norm(c.name) for c in (seed_concepts or [])}
+        used_archs = {
+            c.layout_architecture
+            for c in (seed_concepts or [])
+            if c.layout_architecture
+        }
+        default_nav = extract_requested_sections(client_text, category)
+
+        built: list[DesignConcept] = []
+        for idx, spec in enumerate(specs):
+            candidate_preset = preset_for_role(spec.screen_role, rank_offset + idx)
+            if candidate_preset.layout_architecture in used_archs:
+                candidate_preset = next(
+                    (p for p in ranked_pool if p.layout_architecture not in used_archs),
+                    ranked_pool[(rank_offset + idx) % len(ranked_pool)],
+                )
+            used_archs.add(candidate_preset.layout_architecture)
+
+            raw_name = (spec.name or "").strip().replace("_", " ")
+            conflicting_preset_labels = {
+                _norm(p.name)
+                for p in _LAYOUT_PRESETS
+                if p.layout_architecture != candidate_preset.layout_architecture
+            } | {
+                _norm(p.layout_architecture.replace("_", " "))
+                for p in _LAYOUT_PRESETS
+            } | {
+                _norm(p.slug.replace("_", " "))
+                for p in _LAYOUT_PRESETS
+                if p.layout_architecture != candidate_preset.layout_architecture
+            }
+            if not raw_name or _norm(raw_name) in conflicting_preset_labels:
+                raw_name = candidate_preset.name
+            elif raw_name == raw_name.lower():
+                raw_name = raw_name.title()
+            name = raw_name
+            if _norm(name) in used_names:
+                name = f"{raw_name} Edition"
+            used_names.add(_norm(name))
+
+            p_hex, s_hex, a_hex, b_hex, t_hex = (
+                color_hint
+                if idx == 0 and color_hint is not None
+                else (
+                    candidate_preset.primary_hex,
+                    candidate_preset.secondary_hex,
+                    candidate_preset.accent_hex,
+                    candidate_preset.background_hex,
+                    candidate_preset.text_hex,
+                )
+            )
+            palette = ColorPaletteRecommendation(
+                primary_hex=p_hex,
+                secondary_hex=s_hex,
+                accent_hex=a_hex,
+                background_hex=b_hex,
+                text_hex=t_hex,
+                mood_explanation=candidate_preset.mood_explanation,
+            )
+            typography = TypographyRecommendation(
+                heading_font=candidate_preset.heading_font,
+                body_font=candidate_preset.body_font,
+                pairing_rationale=candidate_preset.pairing_rationale,
+            )
+            sec_names = default_nav[:4]
+            tagline = (spec.tagline or "").strip()
+            preview = _build_preview_spec(
+                category,
+                candidate_preset,
+                sec_names,
+                client_text=client_text,
+                extraction=extraction,
+                intelligence=intelligence,
+                headline_override=tagline or None,
+            )
+            fit_reason = tagline or (
+                f"{candidate_preset.visual_style} direction tailored for {intelligence.website_type}."
+            )
+            notes = (
+                f"{name} ({candidate_preset.layout_architecture}) for {intelligence.website_type} — "
+                f"sections: {', '.join(preview['navLinks'])}; headline: {preview['heroHeadline']}."
+            )
+            snapshot = DesignConceptSpec(
+                name=name,
+                fit_reason=fit_reason,
+                layout_blueprint=list(sec_names) or list(candidate_preset.layout_blueprint),
+                color_palette=palette.model_copy(deep=True),
+                typography=typography.model_copy(deep=True),
+                style_tags=list(candidate_preset.style_tags),
+                prompt_or_template_notes=notes,
+            )
+            cid = _next_concept_id(used_ids)
+            t_key = resolve_template_key(category.key, candidate_preset.slug)
+            built.append(
+                DesignConcept(
+                    concept_id=cid,
+                    project_id=project_id,
+                    report_version=report_version,
+                    batch_number=batch_number,
+                    name=name,
+                    fit_reason=fit_reason,
+                    layout_blueprint=list(snapshot.layout_blueprint),
+                    color_palette=palette,
+                    typography=typography,
+                    style_tags=list(candidate_preset.style_tags),
+                    prompt_or_template_notes=notes,
+                    ai_generated_snapshot=snapshot,
+                    template_key=t_key,
+                    design_category=intelligence.website_type,
+                    layout_architecture=candidate_preset.layout_architecture,
+                    visual_style_summary=candidate_preset.visual_style,
+                    why_it_suits=fit_reason,
+                    relevance_rank=rank_offset + idx + 1,
+                    relevance_score=max(65, 96 - (rank_offset + idx) * 4),
+                    preview_spec=preview,
+                    origin="ai_suggestion",
+                )
+            )
+        return _enforce_concept_diversity(
+            built,
+            client_text=client_text,
+            intelligence=intelligence,
+            seed_concepts=seed_concepts,
+        )
 
     def generate(
         self,
@@ -558,68 +875,227 @@ class DesignAgent:
         project_id: str | None = None,
         report_version: int = 1,
         think: bool = False,
+        use_cache: bool = True,
     ) -> DesignSuite:
         """Analyze project goals and generate tailored recommendations plus initial 5+ concepts."""
         normalized_messages = normalize_client_messages(
             messages, context_label="design generation"
         )
-
-        strategy_draft = self.model_client.generate_structured(
-            system_prompt=_STRATEGY_SYSTEM_PROMPT,
-            user_prompt=_build_strategy_prompt(normalized_messages, extraction),
-            response_model=_LLMDesignStrategyDraft,
-            temperature=self.model_client.config.creative_temperature,
-            think=think,
+        client_text = " ".join(
+            m.text.strip() for m in normalized_messages if m.sender == "client" and m.text.strip()
         )
+        cache_key = _design_cache_key(self.model_client, normalized_messages, extraction)
+        if use_cache:
+            with _DESIGN_CACHE_LOCK:
+                cached_suite = _DESIGN_SUITE_CACHE.get(cache_key)
+            if cached_suite is not None:
+                t_start = time.perf_counter()
+                rebound_concepts = [
+                    c.model_copy(update={"project_id": project_id, "report_version": report_version})
+                    for c in cached_suite.concepts
+                ]
+                rebound = cached_suite.model_copy(update={"concepts": rebound_concepts})
+                tpl_start = time.perf_counter()
+                rebound = attach_curated_templates(
+                    rebound, client_text=client_text, offset=0, extraction=extraction
+                )
+                tpl_ms = round((time.perf_counter() - tpl_start) * 1000, 2)
+                return rebound.model_copy(
+                    update={
+                        "telemetry_ms": {
+                            "analysis_ms": round((time.perf_counter() - t_start) * 1000, 2),
+                            "template_retrieval_ms": tpl_ms,
+                            "cache_hit": 1.0,
+                        }
+                    }
+                )
 
-        intelligence = WebsiteDesignIntelligence(
-            website_type=strategy_draft.website_type.strip() or "Custom Business Website",
-            primary_purpose=strategy_draft.primary_purpose.strip()
-            or "Present offerings clearly and convert visitors.",
-            target_audience=strategy_draft.target_audience.strip() or "Prospective customers",
-            key_user_actions=_clean_string_list(
-                strategy_draft.key_user_actions, ["Explore offerings", "Submit inquiry"]
+        analysis_start = time.perf_counter()
+        if self.model_client.is_live_ollama_client():
+            fast_system = (
+                "Senior UI/UX director: return compact JSON for this specific client project.\n"
+                "Choose 5 DISTINCT `screen_role` values from: "
+                "split_editorial, catalog_filter_grid, product_detail, analytics_dashboard, mobile_app_frames, "
+                "brand_moodboard, minimal_clean, bento_mosaic, asymmetric_bold, immersive_dark, sidebar_rail, "
+                "action_widget, panorama_gallery, monogram_tiers, magazine_masthead.\n"
+                "Guidance: e-commerce -> storefront + catalog_filter_grid + product_detail + mobile_app_frames + brand_moodboard; "
+                "dashboard/SaaS -> analytics_dashboard + sidebar_rail + minimal_clean + immersive_dark + monogram_tiers; "
+                "mobile app -> mobile_app_frames + minimal_clean + immersive_dark + action_widget + brand_moodboard.\n"
+                "Use crisp domain-specific Title Case for website_type and each 2-3 word concept name "
+                "(never copy screen_role tokens or unrelated layout preset names), plus a crisp 5-8 word project tagline."
+            )
+            fast_draft = self.model_client.generate_structured(
+                system_prompt=fast_system,
+                user_prompt=_build_strategy_prompt(normalized_messages, extraction),
+                response_model=_LLMFastDesignDraft,
+                temperature=self.model_client.config.creative_temperature,
+                think=think,
+                num_predict=460,
+            )
+            raw_type = fast_draft.website_type.strip()
+            clean_type = (
+                raw_type.replace("_", " ").title()
+                if "_" in raw_type or raw_type == raw_type.lower()
+                else raw_type
+            ) or "Custom Digital Product"
+            intelligence = WebsiteDesignIntelligence(
+                website_type=clean_type,
+                primary_purpose=fast_draft.primary_purpose.strip()
+                or "Present offerings clearly and convert visitors.",
+                target_audience=fast_draft.target_audience.strip() or "Prospective customers",
+                key_user_actions=(
+                    [
+                        r.title
+                        for r in (extraction.requirements if extraction else [])
+                        if r.status == "confirmed" and r.category == "features"
+                    ][:4]
+                    or ["Explore offerings", "Submit inquiry"]
+                ),
+                origin="ai_suggestion",
+            )
+            category = detect_website_category(client_text, intelligence)
+            preferred_slugs = set(category.preferred_presets)
+            ranked_pool = [
+                p
+                for p, _s in (
+                    _rank_presets_for_message(
+                        [p for p in _LAYOUT_PRESETS if p.slug in preferred_slugs], client_text, category
+                    )
+                    + _rank_presets_for_message(
+                        [p for p in _LAYOUT_PRESETS if p.slug not in preferred_slugs], client_text, category
+                    )
+                )
+            ]
+            top_preset = ranked_pool[0]
+            color_hint = detect_client_color_hints(client_text)
+            rec_p, rec_s, rec_a, rec_bg, rec_txt = color_hint or (
+                top_preset.primary_hex,
+                top_preset.secondary_hex,
+                top_preset.accent_hex,
+                top_preset.background_hex,
+                top_preset.text_hex,
+            )
+            recommendations = DesignRecommendations(
+                layout_structure=list(top_preset.layout_blueprint),
+                color_palette=ColorPaletteRecommendation(
+                    primary_hex=rec_p,
+                    secondary_hex=rec_s,
+                    accent_hex=rec_a,
+                    background_hex=rec_bg,
+                    text_hex=rec_txt,
+                    mood_explanation=top_preset.mood_explanation,
+                ),
+                typography=TypographyRecommendation(
+                    heading_font=top_preset.heading_font,
+                    body_font=top_preset.body_font,
+                    pairing_rationale=top_preset.pairing_rationale,
+                ),
+                visual_style_direction=fast_draft.visual_style_direction.strip()
+                or top_preset.visual_style,
+                ui_components_to_prioritize=list(top_preset.layout_blueprint[:4]),
+                origin="ai_suggestion",
+            )
+            diverse_concepts = self._build_live_concepts(
+                specs=fast_draft.concepts[:5],
+                ranked_pool=ranked_pool,
+                category=category,
+                client_text=client_text,
+                intelligence=intelligence,
+                extraction=extraction,
+                project_id=project_id,
+                report_version=report_version,
+                batch_number=1,
+                rank_offset=0,
+                seed_concepts=None,
+                color_hint=color_hint,
+            )
+        else:
+            strategy_draft = self.model_client.generate_structured(
+                system_prompt=_STRATEGY_SYSTEM_PROMPT,
+                user_prompt=_build_strategy_prompt(normalized_messages, extraction),
+                response_model=_LLMDesignStrategyDraft,
+                temperature=self.model_client.config.creative_temperature,
+                think=think,
+                num_predict=260,
+            )
+
+            intelligence = WebsiteDesignIntelligence(
+                website_type=strategy_draft.website_type.strip() or "Custom Business Website",
+                primary_purpose=strategy_draft.primary_purpose.strip()
+                or "Present offerings clearly and convert visitors.",
+                target_audience=strategy_draft.target_audience.strip() or "Prospective customers",
+                key_user_actions=_clean_string_list(
+                    strategy_draft.key_user_actions, ["Explore offerings", "Submit inquiry"]
+                ),
+                origin="ai_suggestion",
+            )
+
+            recommendations = DesignRecommendations(
+                layout_structure=_clean_string_list(
+                    strategy_draft.layout_structure,
+                    ["Hero Section", "Core Offerings", "Trust & Proof", "Primary CTA"],
+                ),
+                color_palette=_to_palette(strategy_draft.color_palette),
+                typography=_to_typography(strategy_draft.typography),
+                visual_style_direction=strategy_draft.visual_style_direction.strip()
+                or "Clean, focused layout aligned with the client's brand.",
+                ui_components_to_prioritize=_clean_string_list(
+                    strategy_draft.ui_components_to_prioritize,
+                    ["Clear Hero CTA", "Feature Cards", "Contact / Booking Form"],
+                ),
+                origin="ai_suggestion",
+            )
+
+            concepts_draft = self.model_client.generate_structured(
+                system_prompt=_CONCEPTS_SYSTEM_PROMPT,
+                user_prompt=_build_concepts_prompt(
+                    normalized_messages, intelligence, recommendations, count=5
+                ),
+                response_model=_LLMConceptsBatchDraft,
+                temperature=self.model_client.config.creative_temperature,
+                think=think,
+                num_predict=450,
+            )
+
+            raw_concepts = _finalize_concepts(
+                concepts_draft.concepts,
+                project_id=project_id,
+                report_version=report_version,
+                batch_number=1,
+            )
+            diverse_concepts = _enforce_concept_diversity(
+                raw_concepts,
+                client_text=client_text,
+                intelligence=intelligence,
+            )
+        analysis_ms = round((time.perf_counter() - analysis_start) * 1000, 2)
+
+        tpl_start = time.perf_counter()
+        suite = attach_curated_templates(
+            DesignSuite(
+                intelligence=intelligence,
+                recommendations=recommendations,
+                concepts=diverse_concepts,
             ),
-            origin="ai_suggestion",
+            client_text=client_text,
+            offset=0,
+            extraction=extraction,
         )
-
-        recommendations = DesignRecommendations(
-            layout_structure=_clean_string_list(
-                strategy_draft.layout_structure,
-                ["Hero Section", "Core Offerings", "Trust & Proof", "Primary CTA"],
-            ),
-            color_palette=_to_palette(strategy_draft.color_palette),
-            typography=_to_typography(strategy_draft.typography),
-            visual_style_direction=strategy_draft.visual_style_direction.strip()
-            or "Clean, focused layout aligned with the client's brand.",
-            ui_components_to_prioritize=_clean_string_list(
-                strategy_draft.ui_components_to_prioritize,
-                ["Clear Hero CTA", "Feature Cards", "Contact / Booking Form"],
-            ),
-            origin="ai_suggestion",
+        tpl_ms = round((time.perf_counter() - tpl_start) * 1000, 2)
+        suite = suite.model_copy(
+            update={
+                "telemetry_ms": {
+                    "analysis_ms": analysis_ms,
+                    "template_retrieval_ms": tpl_ms,
+                }
+            }
         )
-
-        concepts_draft = self.model_client.generate_structured(
-            system_prompt=_CONCEPTS_SYSTEM_PROMPT,
-            user_prompt=_build_concepts_prompt(
-                normalized_messages, intelligence, recommendations, count=5
-            ),
-            response_model=_LLMConceptsBatchDraft,
-            temperature=self.model_client.config.creative_temperature,
-            think=think,
-        )
-
-        concepts = _finalize_concepts(
-            concepts_draft.concepts,
-            project_id=project_id,
-            report_version=report_version,
-            batch_number=1,
-        )
-        return DesignSuite(
-            intelligence=intelligence,
-            recommendations=recommendations,
-            concepts=concepts,
-        )
+        if use_cache:
+            with _DESIGN_CACHE_LOCK:
+                if len(_DESIGN_SUITE_CACHE) >= _DESIGN_CACHE_MAX_ENTRIES:
+                    _DESIGN_SUITE_CACHE.pop(next(iter(_DESIGN_SUITE_CACHE)))
+                _DESIGN_SUITE_CACHE[cache_key] = suite.model_copy(deep=True)
+        return suite
 
     def generate_more(
         self,
@@ -635,6 +1111,9 @@ class DesignAgent:
         normalized_messages = normalize_client_messages(
             messages, context_label="additional design generation"
         )
+        client_text = " ".join(
+            m.text.strip() for m in normalized_messages if m.sender == "client" and m.text.strip()
+        )
         existing_ids = {c.concept_id for c in existing_suite.concepts}
         existing_names = {_norm(c.name) for c in existing_suite.concepts}
         next_batch = max((c.batch_number for c in existing_suite.concepts), default=1) + 1
@@ -642,28 +1121,84 @@ class DesignAgent:
         collected: list[DesignConcept] = []
         working_existing = list(existing_suite.concepts)
 
-        # Up to 2 passes if Qwen repeats an earlier name so Show More reliably hits `count`.
-        for attempt in range(2):
+        # Run 1 focused pass on real Ollama CPU (2 passes on stub/offline test)
+        max_passes = 1 if self.model_client.is_live_ollama_client() else 2
+        for attempt in range(max_passes):
             remaining = count - len(collected)
             if remaining <= 0:
                 break
 
-            draft = self.model_client.generate_structured(
-                system_prompt=_CONCEPTS_SYSTEM_PROMPT,
-                user_prompt=_build_concepts_prompt(
-                    normalized_messages,
-                    existing_suite.intelligence,
-                    existing_suite.recommendations,
-                    count=remaining,
-                    existing_concepts=working_existing,
-                ),
-                response_model=_LLMMoreConceptsBatchDraft,
-                temperature=self.model_client.config.creative_temperature,
-                think=think,
-            )
+            if self.model_client.is_live_ollama_client():
+                category = detect_website_category(client_text, existing_suite.intelligence)
+                preferred_slugs = set(category.preferred_presets)
+                ranked_pool = [
+                    p
+                    for p, _s in (
+                        _rank_presets_for_message(
+                            [p for p in _LAYOUT_PRESETS if p.slug in preferred_slugs], client_text, category
+                        )
+                        + _rank_presets_for_message(
+                            [p for p in _LAYOUT_PRESETS if p.slug not in preferred_slugs], client_text, category
+                        )
+                    )
+                ]
+                offset = len(working_existing)
+                live_more = self.model_client.generate_structured(
+                    system_prompt=(
+                        "Return JSON with new distinct `concepts` (2-3 word Title Case name, unseen screen_role, short 5-8 word tagline). "
+                        "Never repeat already listed names or screen roles."
+                    ),
+                    user_prompt=_build_concepts_prompt(
+                        normalized_messages,
+                        existing_suite.intelligence,
+                        existing_suite.recommendations,
+                        count=remaining,
+                        existing_concepts=working_existing,
+                    ),
+                    response_model=_LLMLiveMoreConceptsDraft,
+                    temperature=self.model_client.config.creative_temperature,
+                    think=think,
+                    num_predict=400,
+                )
+                fresh = self._build_live_concepts(
+                    specs=live_more.concepts[:remaining],
+                    ranked_pool=ranked_pool,
+                    category=category,
+                    client_text=client_text,
+                    intelligence=existing_suite.intelligence,
+                    extraction=None,
+                    project_id=project_id,
+                    report_version=report_version,
+                    batch_number=next_batch,
+                    rank_offset=offset,
+                    seed_concepts=working_existing,
+                    color_hint=None,
+                )
+                for item in fresh:
+                    existing_ids.add(item.concept_id)
+                    existing_names.add(_norm(item.name))
+                    collected.append(item)
+                    working_existing.append(item)
+                continue
+            else:
+                draft = self.model_client.generate_structured(
+                    system_prompt=_CONCEPTS_SYSTEM_PROMPT,
+                    user_prompt=_build_concepts_prompt(
+                        normalized_messages,
+                        existing_suite.intelligence,
+                        existing_suite.recommendations,
+                        count=remaining,
+                        existing_concepts=working_existing,
+                    ),
+                    response_model=_LLMMoreConceptsBatchDraft,
+                    temperature=self.model_client.config.creative_temperature,
+                    think=think,
+                    num_predict=600,
+                )
+                draft_concepts = draft.concepts[:remaining]
 
             fresh = _finalize_concepts(
-                draft.concepts[:remaining],
+                draft_concepts,
                 existing_ids=existing_ids,
                 existing_names=existing_names,
                 project_id=project_id,
@@ -671,10 +1206,35 @@ class DesignAgent:
                 batch_number=next_batch,
                 allow_name_dedupe_suffix=(attempt == 1),
             )
+            fresh = _enforce_concept_diversity(
+                fresh,
+                client_text=client_text,
+                intelligence=existing_suite.intelligence,
+                seed_concepts=working_existing,
+            )
             for item in fresh:
                 existing_ids.add(item.concept_id)
                 existing_names.add(_norm(item.name))
                 collected.append(item)
                 working_existing.append(item)
 
-        return collected
+        if len(collected) < count:
+            temp_suite = existing_suite.model_copy(update={"concepts": working_existing})
+            curated_fill = build_more_curated_concepts(
+                temp_suite,
+                client_text=client_text,
+                project_id=project_id,
+                report_version=report_version,
+                count=count - len(collected),
+                batch_number=next_batch,
+            )
+            collected.extend(curated_fill)
+
+        # Ensure every returned Show More concept carries an unseen layout architecture & SVG preview
+        padded_suite = existing_suite.model_copy(update={"concepts": collected[:count]})
+        enriched_suite = attach_curated_templates(
+            padded_suite,
+            client_text=client_text,
+            offset=len(existing_suite.concepts),
+        )
+        return list(enriched_suite.concepts)

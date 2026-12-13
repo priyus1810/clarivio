@@ -36,8 +36,9 @@ class AIConfig:
     # Number of extra attempts if Ollama returns malformed JSON or a transient error.
     max_retries: int = 2
 
-    # Default context window override if needed (4096 keeps local inference responsive).
-    num_ctx: int = int(os.getenv("CLARIVIO_NUM_CTX", "4096"))
+    # Compact context window keeps local CPU inference fast while remaining configurable.
+    num_ctx: int = int(os.getenv("CLARIVIO_NUM_CTX", "2048"))
+    keep_alive: str = os.getenv("CLARIVIO_KEEP_ALIVE", "60m")
 
     # Persistent local storage paths (used automatically across restarts).
     storage_path: Path = Path(
@@ -55,9 +56,9 @@ class AIConfig:
     image_provider: str = os.getenv("CLARIVIO_IMAGE_PROVIDER", "auto")
     image_width: int = int(os.getenv("CLARIVIO_IMAGE_WIDTH", "768"))
     image_height: int = int(os.getenv("CLARIVIO_IMAGE_HEIGHT", "512"))
-    image_timeout_seconds: float = float(os.getenv("CLARIVIO_IMAGE_TIMEOUT", "60"))
+    image_timeout_seconds: float = float(os.getenv("CLARIVIO_IMAGE_TIMEOUT", "22"))
     image_rate_limit_wait_seconds: float = float(
-        os.getenv("CLARIVIO_IMAGE_RATE_LIMIT_WAIT", "55")
+        os.getenv("CLARIVIO_IMAGE_RATE_LIMIT_WAIT", "8")
     )
     local_sd_url: str = os.getenv("CLARIVIO_LOCAL_SD_URL", "")
     hf_token: str = os.getenv("HF_TOKEN", os.getenv("HUGGINGFACEHUB_API_TOKEN", ""))

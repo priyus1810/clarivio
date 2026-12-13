@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import ValidationError
+from fastapi import Body, FastAPI, HTTPException, Query, Response
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, ValidationError
+
+from ai_engine.curated_designs import render_template_svg
 
 from ai_engine.model import (
     ModelNotAvailableError,
@@ -24,9 +26,18 @@ from ai_engine.schemas import (
     ProjectAnalysisOutput,
     ProjectBriefReport,
     ProjectHistoryResponse,
+    ReanalyzeProjectRequest,
+    RefreshSectionName,
+    RefreshSectionRequest,
     ShowMoreDesignsRequest,
     ShowMoreDesignsResponse,
 )
+
+
+class _RefreshSectionBody(BaseModel):
+    section: RefreshSectionName
+    generate_images: bool = True
+    preserve_user_edits: bool = True
 
 
 def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
@@ -61,6 +72,59 @@ def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
         try:
             return engine.analyze_project(request)
         except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OllamaTimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except (OllamaConnectionError, ModelNotAvailableError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except StructuredOutputError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/reanalyze", response_model=ProjectAnalysisOutput)
+    def reanalyze_project(request: ReanalyzeProjectRequest) -> ProjectAnalysisOutput:
+        """Re-analyse a saved project from its original messages into a new version."""
+        try:
+            return engine.reanalyze_project(request)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OllamaTimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except (OllamaConnectionError, ModelNotAvailableError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except StructuredOutputError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(
+        "/projects/{project_id}/refresh-section",
+        response_model=ProjectAnalysisOutput,
+    )
+    def refresh_project_section(
+        project_id: str,
+        body: _RefreshSectionBody | None = Body(default=None),
+        section: RefreshSectionName | None = Query(default=None),
+        generate_images: bool = Query(default=True),
+        preserve_user_edits: bool = Query(default=True),
+    ) -> ProjectAnalysisOutput:
+        """Refresh a single section cleanly without re-running unrelated agents."""
+        chosen_section = body.section if body is not None else section
+        if chosen_section is None:
+            raise HTTPException(status_code=422, detail="'section' is required.")
+        try:
+            return engine.refresh_section(
+                RefreshSectionRequest(
+                    project_id=project_id,
+                    section=chosen_section,
+                    generate_images=body.generate_images if body is not None else generate_images,
+                    preserve_user_edits=(
+                        body.preserve_user_edits if body is not None else preserve_user_edits
+                    ),
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except OllamaTimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -162,12 +226,22 @@ def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/design-templates/{category}/{variant_slug}.svg", include_in_schema=False)
+    def get_curated_design_template(category: str, variant_slug: str) -> Response:
+        """Serve crisp category-matched curated website template UI SVGs immediately."""
+        svg_bytes = render_template_svg(category, variant_slug)
+        return Response(
+            content=svg_bytes,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
     @app.get("/projects/{project_id}/designs/{concept_id}/image")
-    def get_design_concept_image(project_id: str, concept_id: str) -> FileResponse:
-        """Serve the generated preview image file for a design concept."""
+    def get_design_concept_image(project_id: str, concept_id: str) -> Response:
+        """Serve the generated or curated preview image for a design concept."""
         try:
-            image_path, mime_type = engine.get_design_image_file(project_id, concept_id)
-            return FileResponse(path=str(image_path), media_type=mime_type)
+            image_bytes, mime_type = engine.get_design_image_bytes(project_id, concept_id)
+            return Response(content=image_bytes, media_type=mime_type)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -183,6 +257,19 @@ def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
         """Export a concept's CSS variables, JSON tokens, Markdown spec, and image info."""
         try:
             return engine.export_design_concept(project_id, concept_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/projects/{project_id}/designs/{concept_id}/retry-image",
+        response_model=DesignConceptActionResponse,
+    )
+    def retry_design_concept_image_route(
+        project_id: str, concept_id: str
+    ) -> DesignConceptActionResponse:
+        """Retry image generation for a single design concept."""
+        try:
+            return engine.retry_design_concept_image(project_id, concept_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

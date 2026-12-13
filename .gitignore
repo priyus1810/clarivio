@@ -16,8 +16,12 @@ __pycache__/
 .env
 .env.*
 
-# Local AI engine state/logs generated during standalone testing
+# Local AI/Backend state and logs generated during standalone runs
 ai_engine/.local_data/
+backend/.local_data/
+*.db
+*.db-shm
+*.db-wal
 
 # Node.js / Vite Frontend & Logs
 logs
