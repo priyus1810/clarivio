@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react'
+import { ClarivioLogo } from '../components/brand/ClarivioLogo'
 import { CloseIcon, PaperclipIcon } from '../components/icons/Icons'
 import { getPreferredGreetingName } from '../types/models'
 
@@ -111,9 +112,9 @@ export function DashboardPage({ user, onSubmitRequest }) {
     <div className="flex flex-1 flex-col items-center justify-center py-6 sm:py-10">
       <div className="w-full max-w-2xl">
         <header className="mb-8 text-center sm:mb-10">
-          <p className="text-xs font-medium tracking-[0.16em] text-burgundy uppercase">
-            Clarivio
-          </p>
+          <div className="mb-3 flex justify-center">
+            <ClarivioLogo size="sm" showWordmark />
+          </div>
           <h1 className="mt-2 font-display text-4xl leading-tight font-semibold tracking-[-0.025em] text-ink sm:text-5xl">
             {welcomeHeading}
           </h1>

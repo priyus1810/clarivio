@@ -196,6 +196,7 @@ function ClarivioShell() {
         setWorkspaceState((prev) => startFreshWorkspaceState(prev))
         return
       }
+      setProjects([])
       setIsLoadingProjects(true)
       try {
         const [list, prefs] = await Promise.all([
@@ -257,6 +258,8 @@ function ClarivioShell() {
     }
     activeRequestIdRef.current = null
     openedHistoryProjectIdRef.current = null
+    setIsProfileModalOpen(false)
+    setProjects([])
     setWorkspaceState((prev) => startFreshWorkspaceState(prev))
     setNotification(null)
     setUser(nextUser)

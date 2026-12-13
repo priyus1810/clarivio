@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { FlowingBackground } from '../background/FlowingBackground'
-import { ClarivioLogo, MenuIcon } from '../icons/Icons'
+import { ClarivioLogo } from '../brand/ClarivioLogo'
+import { MenuIcon } from '../icons/Icons'
 import { Sidebar } from './Sidebar'
 
 export function AppLayout({
@@ -43,12 +44,9 @@ export function AppLayout({
           <button
             type="button"
             onClick={onNavigateHome}
-            className="flex items-center gap-2.5 text-left"
+            className="flex items-center text-left"
           >
-            <ClarivioLogo className="h-7 w-7" />
-            <span className="font-display text-lg font-semibold tracking-[-0.01em] text-ink">
-              Clarivio
-            </span>
+            <ClarivioLogo size="sm" showWordmark />
           </button>
 
           <div className="flex items-center gap-3">
