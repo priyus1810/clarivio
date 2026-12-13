@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useTheme } from '../../context/useTheme'
+import { getPreferredDisplayName } from '../../types/models'
 import {
   ChevronSelectorIcon,
   LogOutIcon,
@@ -48,7 +49,10 @@ export function UserProfileMenu({ user, onOpenProfile, onLogOut }) {
   }, [isOpen])
 
   const isDark = theme === 'dark'
-  const displayName = user?.fullName || user?.username || 'User'
+  const resolvedFullName = getPreferredDisplayName(user)
+  const displayName =
+    resolvedFullName ||
+    (user?.isGuest || user?.userId === 'guest' ? 'Guest' : 'Clarivio User')
   const secondaryLabel = user?.username
     ? `@${user.username}`
     : user?.email || ''

@@ -1,4 +1,29 @@
-# Logs
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python caches and compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment variables
+.env
+.env.*
+
+# Local AI/Backend state and logs generated during standalone runs
+ai_engine/.local_data/
+backend/.local_data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node.js / Vite Frontend & Logs
 logs
 *.log
 npm-debug.log*
@@ -6,17 +31,17 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
-
 node_modules
 dist
 dist-ssr
 *.local
 
-# Editor directories and files
+# OS and IDE files
+.DS_Store
+Thumbs.db
 .vscode/*
 !.vscode/extensions.json
-.idea
-.DS_Store
+.idea/
 *.suo
 *.ntvs*
 *.njsproj

@@ -1,5 +1,4 @@
-import { useState } from 'react'
-import { LoadingState } from '../components/brand/LoadingState'
+import { useEffect, useState } from 'react'
 import { ArrowLeftIcon, PlusIcon } from '../components/icons/Icons'
 import { downloadProjectBriefPdf, formatDateLabel } from '../utils/pdfExport'
 
@@ -11,6 +10,11 @@ function displayValue(value) {
 function renderEntryText(item) {
   if (typeof item === 'string') return item
   if (item && typeof item === 'object') {
+    if (item.requirementTitle) {
+      return item.excerpt
+        ? `${item.requirementTitle} (${item.classificationLabel || item.classification || 'Evidence'}): ${item.excerpt}`
+        : `${item.requirementTitle} (${item.classificationLabel || 'Missing'}) — ${item.noEvidenceReason || 'Not mentioned in client message.'}`
+    }
     return (
       item.text ||
       item.excerpt ||
@@ -24,12 +28,66 @@ function renderEntryText(item) {
   return ''
 }
 
-function CompleteProjectRecord({ project, onBack }) {
-  const analysis = project.analysis || {}
-  const clarityHub = project.clarityHub || {}
-  const visualResources = project.visualResources || {}
-  const qc = project.questionsAndChecklist || {}
-  const brief = project.projectBrief || {}
+function CompleteProjectRecord({
+  project,
+  onBack,
+  onOpenInWorkspace,
+  onFetchProjectHistory,
+  onFetchReportVersion,
+}) {
+  const [versionSummaries, setVersionSummaries] = useState([])
+  const [versionOverride, setVersionOverride] = useState(null)
+  const [isLoadingVersion, setIsLoadingVersion] = useState(false)
+
+  useEffect(() => {
+    let ignore = false
+    async function loadVersions() {
+      if (!onFetchProjectHistory || !project?.projectId) return
+      try {
+        const history = await onFetchProjectHistory(project.projectId)
+        if (!ignore && Array.isArray(history?.reports)) {
+          setVersionSummaries(history.reports)
+        }
+      } catch {
+        // Ignore if project exists only in local cache
+      }
+    }
+    loadVersions()
+    return () => {
+      ignore = true
+    }
+  }, [project?.projectId, project?.versionNumber, onFetchProjectHistory])
+
+  const selectedVersionNumber =
+    versionOverride?.versionNumber ?? (project.versionNumber || 1)
+  const activeRecord = versionOverride?.record || project
+
+  const handleSelectVersion = async (versionNum) => {
+    if (!onFetchReportVersion || versionNum === selectedVersionNumber) return
+    if (versionNum === (project.versionNumber || 1)) {
+      setVersionOverride(null)
+      return
+    }
+    setIsLoadingVersion(true)
+    try {
+      const versionRecord = await onFetchReportVersion(
+        project.projectId,
+        versionNum,
+        project
+      )
+      if (versionRecord) {
+        setVersionOverride({ versionNumber: versionNum, record: versionRecord })
+      }
+    } finally {
+      setIsLoadingVersion(false)
+    }
+  }
+
+  const analysis = activeRecord.analysis || {}
+  const clarityHub = activeRecord.clarityHub || {}
+  const visualResources = activeRecord.visualResources || {}
+  const qc = activeRecord.questionsAndChecklist || {}
+  const brief = activeRecord.projectBrief || {}
 
   const overview = brief.projectOverview || {}
   const outcomes = brief.expectedOutcomes || {}
@@ -57,26 +115,63 @@ function CompleteProjectRecord({ project, onBack }) {
             <span>Back to History</span>
           </button>
           <h1 className="font-display text-3xl font-semibold tracking-[-0.02em] text-ink sm:text-4xl">
-            {project.projectTitle || 'Project Record'}
+            {activeRecord.projectTitle || 'Project Record'}
           </h1>
           <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-ink-muted">
-            <span>Status: {project.status || 'In Progress'}</span>
+            <span>Status: {activeRecord.status || 'In Progress'}</span>
             <span>·</span>
-            <span>Version: v{project.versionNumber || 1}.0</span>
+            <span>Version: v{activeRecord.versionNumber || 1}.0</span>
             <span>·</span>
-            <span>Created: {formatDateLabel(project.createdAt)}</span>
+            <span>Created: {formatDateLabel(activeRecord.createdAt)}</span>
             <span>·</span>
-            <span>Last Updated: {formatDateLabel(project.updatedAt)}</span>
+            <span>Last Updated: {formatDateLabel(activeRecord.updatedAt)}</span>
           </div>
+
+          {versionSummaries.length > 1 && (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-ink-muted">
+                Archived Versions:
+              </span>
+              {versionSummaries.map((ver) => {
+                const isSelected = ver.report_version === selectedVersionNumber
+                return (
+                  <button
+                    key={ver.report_version}
+                    type="button"
+                    disabled={isLoadingVersion}
+                    onClick={() => handleSelectVersion(ver.report_version)}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      isSelected
+                        ? 'bg-burgundy text-burgundy-contrast'
+                        : 'border border-line-strong bg-offwhite text-ink hover:bg-champagne'
+                    }`}
+                  >
+                    v{ver.report_version}.0 ({ver.clarity_score}%)
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => downloadProjectBriefPdf(project)}
-          className="rounded-full bg-burgundy px-5 py-2.5 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover"
-        >
-          Download PDF
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onOpenInWorkspace && (
+            <button
+              type="button"
+              onClick={() => onOpenInWorkspace(project.projectId)}
+              className="rounded-full border border-burgundy-border bg-burgundy-soft px-5 py-2.5 text-sm font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast"
+            >
+              Open in Workspace
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => downloadProjectBriefPdf(activeRecord)}
+            className="rounded-full bg-burgundy px-5 py-2.5 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover"
+          >
+            Download PDF
+          </button>
+        </div>
       </div>
 
       {/* ONE continuous, scrollable snapshot across all 5 workflow stages */}
@@ -93,13 +188,13 @@ function CompleteProjectRecord({ project, onBack }) {
                 Complete Original Client Message
               </h3>
               <p className="mt-2 whitespace-pre-wrap rounded-xl border border-line bg-cream-elevated px-4 py-3.5 text-sm leading-relaxed text-ink">
-                {displayValue(project.originalClientMessage)}
+                {displayValue(activeRecord.originalClientMessage)}
               </p>
             </div>
 
             <div>
               <h3 className="text-xs font-medium tracking-wider text-burgundy uppercase">
-                AI Analysis
+                Requirement Summary
               </h3>
               {analysis.aiAnalysis ? (
                 <div className="mt-2 rounded-xl border border-line bg-cream-elevated px-4 py-3.5 text-sm leading-relaxed text-ink">
@@ -110,7 +205,7 @@ function CompleteProjectRecord({ project, onBack }) {
                 </div>
               ) : (
                 <p className="mt-2 text-sm text-ink-muted">
-                  No AI analysis recorded for this project.
+                  No requirement summary recorded for this project.
                 </p>
               )}
             </div>
@@ -318,7 +413,7 @@ function CompleteProjectRecord({ project, onBack }) {
             <div className="grid gap-4 md:grid-cols-2">
               <div>
                 <h3 className="text-xs font-medium tracking-wider text-burgundy uppercase">
-                  Visual Suggestions
+                  Visual Direction
                 </h3>
                 {(visualResources.visualSuggestions || []).length > 0 ? (
                   <ul className="mt-2 space-y-2 text-xs leading-relaxed text-ink">
@@ -330,7 +425,7 @@ function CompleteProjectRecord({ project, onBack }) {
                   </ul>
                 ) : (
                   <p className="mt-2 text-sm text-ink-muted">
-                    No visual suggestions recorded.
+                    No visual direction recorded.
                   </p>
                 )}
               </div>
@@ -442,7 +537,7 @@ function CompleteProjectRecord({ project, onBack }) {
                 1. Client&apos;s Original Message
               </h3>
               <p className="mt-1.5 whitespace-pre-wrap text-ink">
-                {displayValue(project.originalClientMessage)}
+                {displayValue(activeRecord.originalClientMessage)}
               </p>
             </div>
 
@@ -452,7 +547,7 @@ function CompleteProjectRecord({ project, onBack }) {
               </h3>
               <p className="mt-1.5 text-ink">
                 <strong>Title:</strong>{' '}
-                {displayValue(overview.projectTitle || project.projectTitle)} ·{' '}
+                {displayValue(overview.projectTitle || activeRecord.projectTitle)} ·{' '}
                 <strong>Type:</strong> {displayValue(overview.projectType)}
               </p>
               <p className="mt-1 text-ink-muted">
@@ -569,6 +664,9 @@ export function HistoryPage({
   projects,
   isLoading = false,
   onAddNewRequest,
+  onOpenInWorkspace,
+  onFetchProjectHistory,
+  onFetchReportVersion,
 }) {
   const [selectedProjectId, setSelectedProjectId] = useState(null)
 
@@ -579,8 +677,12 @@ export function HistoryPage({
   if (selectedProject) {
     return (
       <CompleteProjectRecord
+        key={`${selectedProject.projectId}-${selectedProject.versionNumber || 1}`}
         project={selectedProject}
         onBack={() => setSelectedProjectId(null)}
+        onOpenInWorkspace={onOpenInWorkspace}
+        onFetchProjectHistory={onFetchProjectHistory}
+        onFetchReportVersion={onFetchReportVersion}
       />
     )
   }
@@ -604,7 +706,9 @@ export function HistoryPage({
 
       <section className="flex-1 rounded-2xl border border-line-strong/80 bg-offwhite shadow-[0_10px_28px_rgba(26,22,21,0.05)]">
         {isLoading ? (
-          <LoadingState message="Loading project history..." />
+          <div className="p-10 text-center text-sm text-ink-muted">
+            Loading project history...
+          </div>
         ) : projects.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <p className="font-serif text-xl font-medium text-ink">
@@ -652,7 +756,16 @@ export function HistoryPage({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center">
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {onOpenInWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenInWorkspace(project.projectId)}
+                      className="rounded-full border border-line-strong bg-offwhite px-4 py-2 text-xs font-medium text-ink transition-colors hover:border-burgundy-border hover:bg-champagne sm:text-sm"
+                    >
+                      Open in Workspace
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSelectedProjectId(project.projectId)}

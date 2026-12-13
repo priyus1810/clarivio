@@ -1,6 +1,7 @@
 export const PUBLIC_PAGES = {
   HOME: 'home',
   AUTH: 'auth',
+  SETTINGS: 'settings',
 }
 
 export const NAV_ITEMS = [

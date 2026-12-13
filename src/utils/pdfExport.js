@@ -3,10 +3,10 @@ import { jsPDF } from 'jspdf'
 function valueOrNotSpecified(value) {
   if (Array.isArray(value)) {
     const cleaned = value.map((item) => String(item).trim()).filter(Boolean)
-    return cleaned.length > 0 ? cleaned : ['Not Specified']
+    return cleaned.length > 0 ? cleaned : ['Not specified']
   }
   const str = typeof value === 'string' ? value.trim() : ''
-  return str || 'Not Specified'
+  return str || 'Not specified'
 }
 
 export function formatBriefAsPlainText(project) {
@@ -16,6 +16,22 @@ export function formatBriefAsPlainText(project) {
   const design = brief.designDirection || {}
   const timeline = brief.timeline || {}
   const constraints = brief.constraintsAndNotes || {}
+  const details = brief.structuredDetails || {}
+  const confirmedList =
+    details.confirmedRequirements ||
+    (project.analysis?.confirmedInformation || []).map((i) => i.title || i.text || String(i))
+  const unclearList =
+    details.unclearRequirements ||
+    (project.analysis?.unclearInformation || []).map((i) => i.title || i.text || String(i))
+  const missingList =
+    details.missingInformation ||
+    (project.analysis?.missingInformation || []).map((i) => i.title || i.text || String(i))
+  const evidenceList =
+    details.evidence ||
+    (project.clarityHub?.evidenceTracking || []).map((ev) => ev?.excerpt || '').filter(Boolean)
+  const checklistItems = (project.questionsAndChecklist?.deliverablesChecklist || []).map(
+    (d) => `[${d.completed ? 'x' : ' '}] ${d.text}`
+  )
 
   const lines = [
     `CLARIVIO — PROJECT BRIEF`,
@@ -31,14 +47,24 @@ export function formatBriefAsPlainText(project) {
     `Description: ${valueOrNotSpecified(overview.projectDescription)}`,
     `Requirements Summary: ${valueOrNotSpecified(overview.requirementsSummary)}`,
     '',
-    '3. EXPECTED OUTCOMES',
+    '3. CLIENT REQUIREMENTS & EVIDENCE',
+    'Confirmed Requirements:',
+    ...valueOrNotSpecified(confirmedList).map((x) => `- ${x}`),
+    'Unclear Requirements:',
+    ...valueOrNotSpecified(unclearList).map((x) => `- ${x}`),
+    'Missing Information:',
+    ...valueOrNotSpecified(missingList).map((x) => `- ${x}`),
+    'Supporting Client Evidence:',
+    ...valueOrNotSpecified(evidenceList).map((x) => `- ${x}`),
+    '',
+    '4. EXPECTED OUTCOMES',
     `Expected Results: ${valueOrNotSpecified(outcomes.expectedResults)}`,
     'Project Objectives:',
     ...valueOrNotSpecified(outcomes.projectObjectives).map((x) => `- ${x}`),
     'Expected Functionality:',
     ...valueOrNotSpecified(outcomes.expectedFunctionality).map((x) => `- ${x}`),
     '',
-    '4. DESIGN DIRECTION',
+    '5. DESIGN DIRECTION',
     `Confirmed Visual Preferences: ${valueOrNotSpecified(design.confirmedVisualPreferences)}`,
     `Colour Preferences: ${valueOrNotSpecified(design.colourPreferences)}`,
     `Typography Preferences: ${valueOrNotSpecified(design.typographyPreferences)}`,
@@ -46,19 +72,22 @@ export function formatBriefAsPlainText(project) {
     ...valueOrNotSpecified(design.designReferences).map((x) => `- ${x}`),
     `Unconfirmed Design Preferences: ${valueOrNotSpecified(design.unconfirmedDesignPreferences)}`,
     '',
-    '5. TIMELINE',
+    '6. BUDGET & TIMELINE',
+    `Budget: ${valueOrNotSpecified(details.budget || timeline.expectedDuration?.replace(/^Budget:\s*/i, ''))}`,
     `Project Deadline: ${valueOrNotSpecified(timeline.projectDeadline)}`,
-    `Expected Duration: ${valueOrNotSpecified(timeline.expectedDuration)}`,
     'Milestones:',
     ...valueOrNotSpecified(timeline.milestones).map((x) => `- ${x}`),
     `Delivery Schedule: ${valueOrNotSpecified(timeline.deliverySchedule)}`,
     '',
-    '6. QUESTIONS FOR CLIENT',
+    '7. QUESTIONS FOR CLIENT',
     ...valueOrNotSpecified(brief.questionsForClient).map(
       (q, i) => `${i + 1}. ${q}`
     ),
     '',
-    '7. CONSTRAINTS & NOTES',
+    '8. DELIVERABLES & CHECKLIST',
+    ...valueOrNotSpecified(checklistItems).map((x) => `- ${x}`),
+    '',
+    '9. CONSTRAINTS & NOTES',
     `Missing Resources: ${valueOrNotSpecified(constraints.missingResources)}`,
     `Unconfirmed Requirements: ${valueOrNotSpecified(constraints.unconfirmedRequirements)}`,
     `Project Limitations: ${valueOrNotSpecified(constraints.projectLimitations)}`,
@@ -163,6 +192,22 @@ export function downloadProjectBriefPdf(project) {
   const design = brief.designDirection || {}
   const timeline = brief.timeline || {}
   const constraints = brief.constraintsAndNotes || {}
+  const details = brief.structuredDetails || {}
+  const confirmedList =
+    details.confirmedRequirements ||
+    (project.analysis?.confirmedInformation || []).map((i) => i.title || i.text || String(i))
+  const unclearList =
+    details.unclearRequirements ||
+    (project.analysis?.unclearInformation || []).map((i) => i.title || i.text || String(i))
+  const missingList =
+    details.missingInformation ||
+    (project.analysis?.missingInformation || []).map((i) => i.title || i.text || String(i))
+  const evidenceList =
+    details.evidence ||
+    (project.clarityHub?.evidenceTracking || []).map((ev) => ev?.excerpt || '').filter(Boolean)
+  const checklistItems = (project.questionsAndChecklist?.deliverablesChecklist || []).map(
+    (d) => `[${d.completed ? 'x' : ' '}] ${d.text}`
+  )
 
   doc.setFont('times', 'bold')
   doc.setFontSize(16)
@@ -186,28 +231,37 @@ export function downloadProjectBriefPdf(project) {
   addField('Project Description', overview.projectDescription)
   addField('Summary of Requirements', overview.requirementsSummary)
 
-  addSectionHeading('3. Expected Outcomes')
+  addSectionHeading('3. Client Requirements & Evidence')
+  addField('Confirmed Requirements', confirmedList)
+  addField('Unclear Requirements', unclearList)
+  addField('Missing Information', missingList)
+  addField('Supporting Client Evidence', evidenceList)
+
+  addSectionHeading('4. Expected Outcomes')
   addField('Expected Results', outcomes.expectedResults)
   addField('Project Objectives', outcomes.projectObjectives)
   addField('Expected Functionality', outcomes.expectedFunctionality)
 
-  addSectionHeading('4. Design Direction')
+  addSectionHeading('5. Design Direction')
   addField('Confirmed Visual Preferences', design.confirmedVisualPreferences)
   addField('Colour Preferences', design.colourPreferences)
   addField('Typography Preferences', design.typographyPreferences)
   addField('Design References', design.designReferences)
   addField('Unconfirmed Design Preferences', design.unconfirmedDesignPreferences)
 
-  addSectionHeading('5. Timeline')
+  addSectionHeading('6. Budget & Timeline')
+  addField('Budget', details.budget || timeline.expectedDuration?.replace(/^Budget:\s*/i, ''))
   addField('Project Deadline', timeline.projectDeadline)
-  addField('Expected Duration', timeline.expectedDuration)
   addField('Milestones', timeline.milestones)
   addField('Delivery Schedule', timeline.deliverySchedule)
 
-  addSectionHeading('6. Questions for Client')
+  addSectionHeading('7. Questions for Client')
   addField('', brief.questionsForClient)
 
-  addSectionHeading('7. Constraints & Notes')
+  addSectionHeading('8. Deliverables & Checklist')
+  addField('', checklistItems)
+
+  addSectionHeading('9. Constraints & Notes')
   addField('Missing Resources', constraints.missingResources)
   addField('Unconfirmed Requirements', constraints.unconfirmedRequirements)
   addField('Project Limitations', constraints.projectLimitations)

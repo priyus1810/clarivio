@@ -68,7 +68,7 @@ export function Sidebar({
                 onClick={() => handleSelect(item.id)}
                 className={`group relative flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy ${
                   isActive
-                    ? 'bg-burgundy font-medium text-burgundy-contrast shadow-[0_2px_8px_rgba(109,31,53,0.18)]'
+                    ? 'bg-burgundy font-medium text-burgundy-contrast shadow-[var(--accent-shadow)]'
                     : 'font-normal text-ink-muted hover:bg-champagne-hover/85 hover:text-ink'
                 }`}
               >

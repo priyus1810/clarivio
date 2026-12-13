@@ -13,8 +13,28 @@ export function createUserModel(overrides = {}) {
     profilePicture: '',
     preferredLanguage: 'English',
     themePreference: 'light',
+    isGuest: false,
     ...overrides,
   }
+}
+
+export function getPreferredDisplayName(user) {
+  const fullName = typeof user?.fullName === 'string' ? user.fullName.trim() : ''
+  if (!fullName) return ''
+  const normalized = fullName.toLowerCase()
+  const isGuestPlaceholder =
+    (Boolean(user?.isGuest) || user?.userId === 'guest') &&
+    normalized === 'guest'
+  if (isGuestPlaceholder || normalized === 'user') {
+    return ''
+  }
+  return fullName
+}
+
+export function getPreferredGreetingName(user) {
+  const displayName = getPreferredDisplayName(user)
+  if (!displayName) return ''
+  return displayName.split(/\s+/)[0] || displayName
 }
 
 export function createEmptyProjectAnalysis() {
@@ -114,6 +134,7 @@ export function createProjectRecord({
     updatedAt,
     status,
     versionNumber,
+    sectionTimestamps: {},
     analysis: createEmptyProjectAnalysis(),
     clarityHub: createEmptyClarityHub(),
     visualResources: createEmptyVisualResources(),
