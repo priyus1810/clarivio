@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeftIcon, PlusIcon } from '../components/icons/Icons'
+import { ArrowLeftIcon, PlusIcon, TrashIcon } from '../components/icons/Icons'
 import { downloadProjectBriefPdf, formatDateLabel } from '../utils/pdfExport'
 
 function displayValue(value) {
@@ -665,6 +665,9 @@ export function HistoryPage({
   isLoading = false,
   onAddNewRequest,
   onOpenInWorkspace,
+  onDeleteProject,
+  pendingDeletes = [],
+  onUndoDelete,
   onFetchProjectHistory,
   onFetchReportVersion,
 }) {
@@ -703,6 +706,35 @@ export function HistoryPage({
           <span>Add New Request</span>
         </button>
       </header>
+
+      {pendingDeletes.length > 0 && (
+        <div className="mb-4 space-y-2">
+          {pendingDeletes.map((entry) => (
+            <div
+              key={entry.projectId}
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-burgundy-border bg-offwhite px-4 py-3 text-sm text-ink shadow-[0_6px_18px_rgba(26,22,21,0.06)]"
+            >
+              <span>
+                Deleted{' '}
+                <strong className="font-medium">
+                  {entry.projectTitle || 'project'}
+                </strong>
+                . Permanent removal in {entry.secondsRemaining}s.
+              </span>
+              {onUndoDelete && (
+                <button
+                  type="button"
+                  onClick={() => onUndoDelete(entry.projectId)}
+                  className="rounded-full bg-burgundy px-4 py-1.5 text-xs font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover"
+                >
+                  Undo Delete ({entry.secondsRemaining}s)
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       <section className="flex-1 rounded-2xl border border-line-strong/80 bg-offwhite shadow-[0_10px_28px_rgba(26,22,21,0.05)]">
         {isLoading ? (
@@ -757,6 +789,13 @@ export function HistoryPage({
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedProjectId(project.projectId)}
+                    className="rounded-full border border-burgundy-border bg-burgundy-soft px-5 py-2 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast sm:text-sm"
+                  >
+                    View Brief
+                  </button>
                   {onOpenInWorkspace && (
                     <button
                       type="button"
@@ -766,13 +805,17 @@ export function HistoryPage({
                       Open in Workspace
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setSelectedProjectId(project.projectId)}
-                    className="rounded-full border border-burgundy-border bg-burgundy-soft px-5 py-2 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast sm:text-sm"
-                  >
-                    View Brief
-                  </button>
+                  {onDeleteProject && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteProject(project)}
+                      aria-label={`Delete ${project.projectTitle || 'project'}`}
+                      title="Delete project"
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-line-strong bg-offwhite text-ink-muted transition-colors hover:border-burgundy-border hover:bg-burgundy-soft hover:text-burgundy focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy"
+                    >
+                      <TrashIcon className="h-4 w-4" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

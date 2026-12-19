@@ -19,6 +19,7 @@ import {
   addProjectChecklistItem,
   cancelActiveAiJob,
   createProjectRequest,
+  deleteUserProject,
   exportDesignConceptBundle,
   fetchProjectReportVersion,
   fetchProjectVersionHistory,
@@ -27,11 +28,14 @@ import {
   loadMoreProjectDesigns,
   loginWithBackend,
   logoutSession,
+  mutateCachedProjectEntry,
   performDesignConceptAction,
   reanalyzeUserProject,
   refreshProjectSection,
+  removeCachedProjectEntry,
   retryProjectDesignImage,
   saveProjectBriefUpdates,
+  sendProjectFollowUpRequest,
   signUpWithBackend,
   startGuestSession,
   submitProjectClarifications,
@@ -61,6 +65,10 @@ function ClarivioShell() {
   const [workspaceState, setWorkspaceState] = useState(() =>
     createInitialWorkspaceState()
   )
+  const [dashboardDraft, setDashboardDraft] = useState({
+    text: '',
+    attachments: [],
+  })
   const [isLoadingProjects, setIsLoadingProjects] = useState(false)
   const [jobStatusByProject, setJobStatusByProject] = useState({})
   const [reanalyzingByProject, setReanalyzingByProject] = useState({})
@@ -68,6 +76,11 @@ function ClarivioShell() {
   const [refreshingByProject, setRefreshingByProject] = useState({})
   const [sectionErrorByProject, setSectionErrorByProject] = useState({})
   const [notification, setNotification] = useState(null)
+  const [isAddRequestOpen, setIsAddRequestOpen] = useState(false)
+  const [isAddingFollowUp, setIsAddingFollowUp] = useState(false)
+  const [followUpError, setFollowUpError] = useState('')
+  const [pendingDeletes, setPendingDeletes] = useState([])
+  const deleteTimersRef = useRef(new Map())
   const sessionAbortRef = useRef(new AbortController())
   const activeJobIdsRef = useRef(new Set())
   const inFlightRefreshKeysRef = useRef(new Set())
@@ -88,6 +101,103 @@ function ClarivioShell() {
   useEffect(() => {
     openedHistoryProjectIdRef.current = openedHistoryProjectId
   }, [openedHistoryProjectId])
+
+  const clearDeleteTimersOnly = () => {
+    deleteTimersRef.current.forEach(({ timeoutId, intervalId }) => {
+      window.clearTimeout(timeoutId)
+      window.clearInterval(intervalId)
+    })
+    deleteTimersRef.current.clear()
+    setPendingDeletes([])
+  }
+
+  const commitDeleteProject = async (projectId, ownerUserId) => {
+    const entry = deleteTimersRef.current.get(projectId)
+    if (entry) {
+      window.clearTimeout(entry.timeoutId)
+      window.clearInterval(entry.intervalId)
+      deleteTimersRef.current.delete(projectId)
+    }
+    setPendingDeletes((prev) =>
+      prev.filter((d) => d.project.projectId !== projectId)
+    )
+    try {
+      await deleteUserProject(ownerUserId, projectId)
+      setProjects((prev) => prev.filter((p) => p.projectId !== projectId))
+    } catch (err) {
+      showNotification(
+        'error',
+        err?.message || 'Unable to permanently delete project.'
+      )
+    }
+  }
+
+  const flushPendingDeletes = () => {
+    const items = Array.from(deleteTimersRef.current.entries())
+    items.forEach(([pid, entry]) => {
+      window.clearTimeout(entry.timeoutId)
+      window.clearInterval(entry.intervalId)
+      deleteTimersRef.current.delete(pid)
+      if (entry.userId) {
+        void deleteUserProject(entry.userId, pid).catch(() => {})
+      }
+    })
+    setPendingDeletes([])
+  }
+
+  const handleRequestDeleteProject = (project) => {
+    const pid = project?.projectId
+    const ownerUserId = user?.userId
+    if (!pid || !ownerUserId || deleteTimersRef.current.has(pid)) return
+
+    if (activeRequestIdRef.current === pid) {
+      activeRequestIdRef.current = null
+    }
+    if (openedHistoryProjectIdRef.current === pid) {
+      openedHistoryProjectIdRef.current = null
+      setIsAddRequestOpen(false)
+    }
+
+    setPendingDeletes((prev) => [
+      ...prev,
+      { project, secondsRemaining: 10, userId: ownerUserId },
+    ])
+
+    const intervalId = window.setInterval(() => {
+      setPendingDeletes((prev) =>
+        prev.map((item) =>
+          item.project.projectId === pid
+            ? {
+                ...item,
+                secondsRemaining: Math.max(0, item.secondsRemaining - 1),
+              }
+            : item
+        )
+      )
+    }, 1000)
+
+    const timeoutId = window.setTimeout(() => {
+      void commitDeleteProject(pid, ownerUserId)
+    }, 10000)
+
+    deleteTimersRef.current.set(pid, {
+      timeoutId,
+      intervalId,
+      userId: ownerUserId,
+    })
+  }
+
+  const handleUndoDeleteProject = (projectId) => {
+    const entry = deleteTimersRef.current.get(projectId)
+    if (!entry) return
+    window.clearTimeout(entry.timeoutId)
+    window.clearInterval(entry.intervalId)
+    deleteTimersRef.current.delete(projectId)
+    setPendingDeletes((prev) =>
+      prev.filter((d) => d.project.projectId !== projectId)
+    )
+    showNotification('success', 'Delete cancelled — project restored.')
+  }
 
   const abortActiveBackgroundJobs = () => {
     sessionAbortRef.current.abort()
@@ -229,38 +339,51 @@ function ClarivioShell() {
     }
   }, [user?.userId, setAppearance])
 
-  const {
-    workspaceProject,
-  } = resolveWorkspaceViews(projects, workspaceState)
+  const pendingDeleteIds = new Set(
+    pendingDeletes.map((d) => d.project.projectId)
+  )
+  const visibleProjects = projects.filter(
+    (p) => !pendingDeleteIds.has(p.projectId)
+  )
+  const { workspaceProject, openedHistoryProject } = resolveWorkspaceViews(
+    visibleProjects,
+    workspaceState
+  )
+  const isOpenedFromHistory = Boolean(openedHistoryProject)
   const workspaceProjectJob = workspaceProject?.projectId
     ? jobStatusByProject[workspaceProject.projectId] ?? null
     : null
 
-  const startFreshRequest = (targetPage = 'new-request') => {
+  const startFreshRequest = (targetPage = 'dashboard') => {
     activeRequestIdRef.current = null
     openedHistoryProjectIdRef.current = null
+    setIsAddRequestOpen(false)
+    setFollowUpError('')
     setWorkspaceState((prev) => startFreshWorkspaceState(prev))
+    setDashboardDraft({ text: '', attachments: [] })
     setNotification(null)
     setActivePageId(targetPage)
   }
 
   const handleSelectNavItem = (itemId) => {
-    if (itemId === 'new-request') {
-      startFreshRequest('new-request')
-      return
-    }
     setActivePageId(itemId)
   }
 
   const applyAuthenticatedUser = (nextUser) => {
     if (user?.userId && user.userId !== nextUser.userId) {
       abortActiveBackgroundJobs()
+      flushPendingDeletes()
+    } else {
+      clearDeleteTimersOnly()
     }
     activeRequestIdRef.current = null
     openedHistoryProjectIdRef.current = null
+    setIsAddRequestOpen(false)
+    setFollowUpError('')
     setIsProfileModalOpen(false)
     setProjects([])
     setWorkspaceState((prev) => startFreshWorkspaceState(prev))
+    setDashboardDraft({ text: '', attachments: [] })
     setNotification(null)
     setUser(nextUser)
     if (
@@ -295,17 +418,25 @@ function ClarivioShell() {
 
   const handleLogOut = async () => {
     abortActiveBackgroundJobs()
+    flushPendingDeletes()
     await logoutSession()
     activeRequestIdRef.current = null
     openedHistoryProjectIdRef.current = null
+    setIsAddRequestOpen(false)
+    setFollowUpError('')
     setUser(null)
     setProjects([])
     setWorkspaceState((prev) => startFreshWorkspaceState(prev))
+    setDashboardDraft({ text: '', attachments: [] })
     setNotification(null)
     setActivePageId(PUBLIC_PAGES.HOME)
   }
 
   const handleSubmitRequest = async ({ originalClientMessage, attachments }) => {
+    setDashboardDraft({
+      text: originalClientMessage,
+      attachments: attachments || [],
+    })
     const created = await createProjectRequest(
       {
         userId: user?.userId,
@@ -331,9 +462,7 @@ function ClarivioShell() {
     setActivePageId('new-request')
     showNotification(
       'success',
-      created.projectBrief?.projectOverview?.projectDescription
-        ? 'Analysis ready — full project breakdown loaded.'
-        : 'Initial requirement breakdown ready — refining full analysis in background.'
+      'Analysis ready — full project breakdown loaded.'
     )
   }
 
@@ -442,8 +571,43 @@ function ClarivioShell() {
     // Open historical records at New Request (AI summary & classification)
     // while Sidebar New Request / page refresh still resets to a clean intake state
     openedHistoryProjectIdRef.current = projectId
+    setIsAddRequestOpen(false)
+    setFollowUpError('')
     setWorkspaceState((prev) => openHistoryProjectState(prev, projectId))
     setActivePageId('new-request')
+  }
+
+  const handleFollowUpRequest = async (project, followUpMessage) => {
+    const pid = project?.projectId
+    if (!pid) return
+    setIsAddingFollowUp(true)
+    setFollowUpError('')
+    try {
+      const updated = await sendProjectFollowUpRequest(
+        user?.userId,
+        project,
+        followUpMessage,
+        makeProgressiveHandlers(
+          pid,
+          'Re-analysis with newly added request complete across all pages.'
+        )
+      )
+      setProjects((prev) =>
+        prev.map((p) => (p.projectId === updated.projectId ? updated : p))
+      )
+      setIsAddRequestOpen(false)
+      showNotification(
+        'success',
+        `Project re-analysed with previous and new client request (v${updated.versionNumber || 1}.0 saved in History).`
+      )
+    } catch (err) {
+      const msg = err?.message || 'Unable to re-analyse project with the new request.'
+      setFollowUpError(msg)
+      showNotification('error', msg)
+      throw err
+    } finally {
+      setIsAddingFollowUp(false)
+    }
   }
 
   const handleSaveBrief = async (projectId, nextBrief) => {
@@ -576,7 +740,7 @@ function ClarivioShell() {
           <main className="mx-auto w-full max-w-6xl px-6 py-8 sm:px-10">
             <SettingsPage
               user={null}
-              initialTab="appearance"
+              initialTab="customization"
               onNavigateAuth={handleNavigateAuth}
               onNotify={showNotification}
             />
@@ -605,6 +769,15 @@ function ClarivioShell() {
           <DashboardPage
             key={`${user.userId}-${dashboardResetKey}`}
             user={user}
+            draftText={dashboardDraft.text || workspaceProject?.originalClientMessage || ''}
+            draftAttachments={
+              dashboardDraft.attachments?.length
+                ? dashboardDraft.attachments
+                : workspaceProject?.attachments || []
+            }
+            onDraftChange={(nextDraft) =>
+              setDashboardDraft((prev) => ({ ...prev, ...nextDraft }))
+            }
             onSubmitRequest={handleSubmitRequest}
           />
         )
@@ -613,6 +786,17 @@ function ClarivioShell() {
           <NewRequestPage
             key={`${workspaceProject?.projectId ?? 'empty-new-request'}-${workspaceResetKey}`}
             project={workspaceProject}
+            isOpenedFromHistory={isOpenedFromHistory}
+            isAddRequestOpen={isAddRequestOpen}
+            onToggleAddRequest={(nextOpen) => {
+              setIsAddRequestOpen(Boolean(nextOpen))
+              if (followUpError) setFollowUpError('')
+            }}
+            isAddingFollowUp={isAddingFollowUp}
+            followUpError={followUpError}
+            onSubmitFollowUpRequest={(msg) =>
+              handleFollowUpRequest(workspaceProject, msg)
+            }
             isAnalyzing={
               workspaceProjectJob?.jobType === 'analyze' &&
               workspaceProjectJob?.status !== 'completed' &&
@@ -702,10 +886,17 @@ function ClarivioShell() {
       case 'history':
         return (
           <HistoryPage
-            projects={projects}
+            projects={visibleProjects}
             isLoading={isLoadingProjects}
             onAddNewRequest={() => startFreshRequest('dashboard')}
             onOpenInWorkspace={handleOpenInWorkspace}
+            onDeleteProject={handleRequestDeleteProject}
+            pendingDeletes={pendingDeletes.map((d) => ({
+              projectId: d.project.projectId,
+              projectTitle: d.project.projectTitle,
+              secondsRemaining: d.secondsRemaining,
+            }))}
+            onUndoDelete={handleUndoDeleteProject}
             onFetchProjectHistory={fetchProjectVersionHistory}
             onFetchReportVersion={fetchProjectReportVersion}
           />
@@ -716,9 +907,58 @@ function ClarivioShell() {
             key={user.userId}
             user={user}
             onUpdateUser={handleUpdateUser}
-            projects={projects}
-            onRefreshProjects={async () => {
+            projects={visibleProjects}
+            onRefreshProjects={async (mutation = null) => {
               if (!user?.userId) return
+              if (mutation?.deletedProjectId) {
+                removeCachedProjectEntry(user.userId, mutation.deletedProjectId)
+                setProjects((prev) => {
+                  const next = prev.filter(
+                    (p) => p.projectId !== mutation.deletedProjectId
+                  )
+                  setWorkspaceState((ws) => reconcileLoadedProjects(ws, next))
+                  return next
+                })
+                return
+              }
+              if (mutation?.removedAttachment) {
+                const { projectId, attachmentId, attachmentName } =
+                  mutation.removedAttachment
+                const filterAtts = (list = []) =>
+                  list.filter(
+                    (att) =>
+                      String(att.id || att.name) !== String(attachmentId) &&
+                      att.name !== attachmentName
+                  )
+                mutateCachedProjectEntry(user.userId, projectId, (proj) => ({
+                  ...proj,
+                  attachments: filterAtts(proj.attachments || []),
+                }))
+                setProjects((prev) =>
+                  prev.map((p) =>
+                    p.projectId === projectId
+                      ? { ...p, attachments: filterAtts(p.attachments || []) }
+                      : p
+                  )
+                )
+                return
+              }
+              if (mutation?.clearedChatProjectId) {
+                const targetId = mutation.clearedChatProjectId
+                mutateCachedProjectEntry(user.userId, targetId, (proj) => ({
+                  ...proj,
+                  originalClientMessage: '',
+                  clientRequests: [],
+                }))
+                setProjects((prev) =>
+                  prev.map((p) =>
+                    p.projectId === targetId
+                      ? { ...p, originalClientMessage: '', clientRequests: [] }
+                      : p
+                  )
+                )
+                return
+              }
               const refreshed = await fetchUserProjects(user.userId)
               setProjects(refreshed)
               setWorkspaceState((prev) => reconcileLoadedProjects(prev, refreshed))
@@ -732,6 +972,15 @@ function ClarivioShell() {
           <DashboardPage
             key={`${user.userId}-${dashboardResetKey}`}
             user={user}
+            draftText={dashboardDraft.text || workspaceProject?.originalClientMessage || ''}
+            draftAttachments={
+              dashboardDraft.attachments?.length
+                ? dashboardDraft.attachments
+                : workspaceProject?.attachments || []
+            }
+            onDraftChange={(nextDraft) =>
+              setDashboardDraft((prev) => ({ ...prev, ...nextDraft }))
+            }
             onSubmitRequest={handleSubmitRequest}
           />
         )
@@ -761,6 +1010,57 @@ function ClarivioShell() {
             {notification.message}
           </div>
         )}
+        {pendingDeletes.length > 0 && activePageId !== 'history' && (
+          <div className="mb-4 space-y-2">
+            {pendingDeletes.map((entry) => (
+              <div
+                key={entry.project.projectId}
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-burgundy-border bg-offwhite px-4 py-2.5 text-xs text-ink"
+              >
+                <span>
+                  Deleted{' '}
+                  <strong className="font-medium">
+                    {entry.project.projectTitle || 'project'}
+                  </strong>
+                  . Permanent removal in {entry.secondsRemaining}s.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleUndoDeleteProject(entry.project.projectId)}
+                  className="rounded-full bg-burgundy px-3.5 py-1 text-xs font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover"
+                >
+                  Undo Delete ({entry.secondsRemaining}s)
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        {isOpenedFromHistory &&
+          activePageId !== 'history' &&
+          activePageId !== 'settings' &&
+          activePageId !== 'dashboard' &&
+          activePageId !== 'new-request' && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line-strong bg-offwhite px-4 py-2.5 text-xs text-ink">
+              <span className="truncate font-medium">
+                Workspace Project:{' '}
+                <span className="text-burgundy">
+                  {openedHistoryProject?.projectTitle || 'Saved Project'}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddRequestOpen(true)
+                  setFollowUpError('')
+                  setActivePageId('new-request')
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-burgundy-border bg-burgundy-soft px-3.5 py-1 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast"
+              >
+                + Add Request
+              </button>
+            </div>
+          )}
         {workspaceProjectJob &&
           (workspaceProjectJob.status === 'queued' ||
             workspaceProjectJob.status === 'running') && (

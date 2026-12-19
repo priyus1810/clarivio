@@ -7,6 +7,7 @@ const STORAGE_KEYS = {
   SESSION: 'clarivio_active_session',
   USER_PREFIX: 'clarivio_user_',
   PROJECTS_PREFIX: 'clarivio_projects_',
+  DELETED_PROJECTS_PREFIX: 'clarivio_deleted_projects_',
 }
 
 /**
@@ -240,33 +241,163 @@ export async function updateUserProfile(userId, updates) {
   return nextUser
 }
 
+function readDeletedProjectIds(userId) {
+  if (!userId || isGuestUserId(userId)) return new Set()
+  const raw = readJson(`${STORAGE_KEYS.DELETED_PROJECTS_PREFIX}${userId}`, [], false)
+  return new Set(Array.isArray(raw) ? raw.map(String) : [])
+}
+
+function recordDeletedProjectId(userId, projectId) {
+  if (!userId || !projectId || isGuestUserId(userId)) return
+  const next = Array.from(new Set([...readDeletedProjectIds(userId), String(projectId)]))
+  writeJson(`${STORAGE_KEYS.DELETED_PROJECTS_PREFIX}${userId}`, next.slice(-100), false)
+}
+
+function stripInlineImageDataUrl(item) {
+  if (!item || typeof item !== 'object') return item
+  const copy = { ...item }
+  if (typeof copy.imageDataUrl === 'string' && copy.imageDataUrl.startsWith('data:')) {
+    copy.imageDataUrl = ''
+  }
+  if (typeof copy.imageUrl === 'string' && copy.imageUrl.startsWith('data:')) {
+    copy.imageUrl = ''
+  }
+  if (typeof copy.thumbnailUrl === 'string' && copy.thumbnailUrl.startsWith('data:')) {
+    copy.thumbnailUrl = ''
+  }
+  return copy
+}
+
+function compactProjectForStorage(project, { stripDataUrls = false } = {}) {
+  if (!project || typeof project !== 'object') return project
+  if (!stripDataUrls) return project
+  const visualResources = project.visualResources
+    ? {
+        ...project.visualResources,
+        moodboards: Array.isArray(project.visualResources.moodboards)
+          ? project.visualResources.moodboards.map(stripInlineImageDataUrl)
+          : [],
+      }
+    : project.visualResources
+  return {
+    ...project,
+    visualResources,
+  }
+}
+
+function writeProjectsToStorage(userId, projects, useSessionOnly) {
+  if (typeof window === 'undefined' || !userId) return
+  const key = `${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`
+  const storage = useSessionOnly ? getSessionStorage() : window.localStorage
+  if (!storage) return
+  const scoped = projects.filter((project) => project.userId === userId)
+
+  const tryWrite = (payload) => {
+    const serialized = JSON.stringify(payload)
+    if (!useSessionOnly && serialized.length > 2_400_000) {
+      return false
+    }
+    try {
+      storage.setItem(key, serialized)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (tryWrite(scoped)) return
+  const compacted = scoped.map((p) => compactProjectForStorage(p, { stripDataUrls: true }))
+  try {
+    storage.setItem(key, JSON.stringify(compacted))
+  } catch {
+    // Keep as many recent projects as storage quota allows
+    for (let limit = compacted.length - 1; limit >= 1; limit -= 1) {
+      try {
+        storage.setItem(key, JSON.stringify(compacted.slice(0, limit)))
+        return
+      } catch {
+        // Continue trimming oldest entries
+      }
+    }
+  }
+}
+
+function pickPreferredProjectRecord(a, b) {
+  if (!a) return b
+  if (!b) return a
+  const aVer = Number(a.versionNumber) || 1
+  const bVer = Number(b.versionNumber) || 1
+  const aHasBrief = Boolean(a.projectBrief?.projectOverview?.projectDescription)
+  const bHasBrief = Boolean(b.projectBrief?.projectOverview?.projectDescription)
+  if (aHasBrief !== bHasBrief) return aHasBrief ? a : b
+  if (aVer !== bVer) return aVer > bVer ? a : b
+  const aTs = Date.parse(a.updatedAt || a.createdAt || '') || 0
+  const bTs = Date.parse(b.updatedAt || b.createdAt || '') || 0
+  if (aTs !== bTs) return aTs >= bTs ? a : b
+  const aAiImgs = (a.visualResources?.moodboards || []).filter(
+    (m) => m?.imageSource === 'ai_generated' || m?.imageSource === 'cached_ai'
+  ).length
+  const bAiImgs = (b.visualResources?.moodboards || []).filter(
+    (m) => m?.imageSource === 'ai_generated' || m?.imageSource === 'cached_ai'
+  ).length
+  return bAiImgs > aAiImgs ? b : a
+}
+
 export async function fetchUserProjects(userId) {
   if (!userId) return []
   const useSessionOnly = isGuestUserId(userId)
+  const storedRaw = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
+  const deletedIds = readDeletedProjectIds(userId)
+  const cachedList = Array.isArray(storedRaw)
+    ? storedRaw.filter(
+        (project) => project.userId === userId && !deletedIds.has(String(project.projectId))
+      )
+    : []
 
   if (adapters.projects?.list) {
     try {
       const remoteProjects = await adapters.projects.list(userId)
-      const scoped = Array.isArray(remoteProjects)
-        ? remoteProjects.filter((p) => p.userId === userId)
+      const remoteScoped = Array.isArray(remoteProjects)
+        ? remoteProjects.filter(
+            (p) => p.userId === userId && !deletedIds.has(String(p.projectId))
+          )
         : []
-      writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped, useSessionOnly)
-      return scoped
+
+      if (useSessionOnly) {
+        writeProjectsToStorage(userId, remoteScoped, useSessionOnly)
+        return remoteScoped
+      }
+
+      // Merge remote projects with browser-saved archive so ephemeral server DB resets
+      // after logout/login never wipe previously completed project history.
+      const mergedMap = new Map()
+      for (const localItem of cachedList) {
+        if (localItem?.projectId) mergedMap.set(localItem.projectId, localItem)
+      }
+      for (const remoteItem of remoteScoped) {
+        if (!remoteItem?.projectId) continue
+        const prev = mergedMap.get(remoteItem.projectId)
+        mergedMap.set(remoteItem.projectId, pickPreferredProjectRecord(prev, remoteItem))
+      }
+      const mergedList = Array.from(mergedMap.values()).sort((a, b) => {
+        const at = Date.parse(a.updatedAt || a.createdAt || '') || 0
+        const bt = Date.parse(b.updatedAt || b.createdAt || '') || 0
+        return bt - at
+      })
+      writeProjectsToStorage(userId, mergedList, false)
+      return mergedList
     } catch {
       // Fall back to cached local projects when offline
     }
   }
 
-  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
-  return Array.isArray(stored)
-    ? stored.filter((project) => project.userId === userId)
-    : []
+  return cachedList
 }
 
 function persistUserProjects(userId, projects) {
   const useSessionOnly = isGuestUserId(userId)
   const scoped = projects.filter((project) => project.userId === userId)
-  writeJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, scoped, useSessionOnly)
+  writeProjectsToStorage(userId, scoped, useSessionOnly)
   return scoped
 }
 
@@ -336,7 +467,7 @@ export async function createProjectRequest(
   let latestRecord = record
   if (adapters.aiAgent?.analyzeRequest) {
     const aiResult = await adapters.aiAgent.analyzeRequest(record, {
-      resolveOnStage: 'new_request',
+      resolveOnStage: 'project_brief',
       signal,
       onError,
       onProgress: (partialProject, jobMeta) => {
@@ -508,7 +639,7 @@ export async function sendProjectFollowUp(
 
   let latestRecord = project
   const aiResult = await adapters.aiAgent.sendFollowUp(project, trimmed, {
-    resolveOnStage: 'new_request',
+    resolveOnStage: 'project_brief',
     signal,
     onError,
     onProgress: (partialProject, jobMeta) => {
@@ -623,7 +754,7 @@ export async function submitProjectClarifications(
       reanalyze,
     },
     {
-      resolveOnStage: reanalyze ? 'new_request' : null,
+      resolveOnStage: reanalyze ? 'project_brief' : null,
       signal,
       onError,
       onProgress: (partialRes, jobMeta) => {
@@ -754,6 +885,96 @@ export async function fetchProjectReportVersion(
   return adapters.aiAgent.getReportVersion(projectId, version, existingProject)
 }
 
+export async function sendProjectFollowUpRequest(
+  userId,
+  project,
+  followUpMessage,
+  { onProgress = null, onError = null, signal = null } = {}
+) {
+  const trimmed = followUpMessage?.trim()
+  if (!trimmed) {
+    throw new Error('Please paste or enter a new client request before submitting.')
+  }
+  if (!adapters.aiAgent?.sendFollowUp) {
+    throw new Error('Follow-up AI re-analysis adapter is not configured.')
+  }
+
+  let latestRecord = project
+  const aiResult = await adapters.aiAgent.sendFollowUp(project, trimmed, {
+    resolveOnStage: 'project_brief',
+    signal,
+    onError,
+    onProgress: (partialProject, jobMeta) => {
+      if (!partialProject) {
+        onProgress?.(null, jobMeta)
+        return
+      }
+      latestRecord = {
+        ...latestRecord,
+        ...partialProject,
+        updatedAt: partialProject.updatedAt || new Date().toISOString(),
+      }
+      upsertCachedProject(userId, latestRecord)
+      onProgress?.(latestRecord, jobMeta)
+    },
+  })
+
+  const updatedProject = {
+    ...latestRecord,
+    ...aiResult,
+    updatedAt: aiResult.updatedAt || new Date().toISOString(),
+  }
+  upsertCachedProject(userId, updatedProject)
+  return updatedProject
+}
+
+export function removeCachedProjectEntry(userId, projectId) {
+  if (!userId || !projectId) return []
+  recordDeletedProjectId(userId, projectId)
+  const useSessionOnly = isGuestUserId(userId)
+  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
+  if (!Array.isArray(stored)) return []
+  return persistUserProjects(
+    userId,
+    stored.filter((project) => project.projectId !== projectId)
+  )
+}
+
+export function mutateCachedProjectEntry(userId, projectId, updater) {
+  if (!userId || !projectId || typeof updater !== 'function') return null
+  const useSessionOnly = isGuestUserId(userId)
+  const stored = readJson(`${STORAGE_KEYS.PROJECTS_PREFIX}${userId}`, [], useSessionOnly)
+  if (!Array.isArray(stored)) return null
+  let updatedItem = null
+  const nextList = stored.map((project) => {
+    if (project.projectId !== projectId) return project
+    updatedItem = updater(project)
+    return updatedItem
+  })
+  if (updatedItem) {
+    persistUserProjects(userId, nextList)
+  }
+  return updatedItem
+}
+
+export async function deleteUserProject(userId, projectId) {
+  if (!userId || !projectId) {
+    throw new Error('Project ID and user ID are required to delete a project.')
+  }
+
+  if (adapters.projects?.remove) {
+    try {
+      await adapters.projects.remove(userId, projectId)
+    } catch (err) {
+      if (err?.status !== 404) {
+        throw err
+      }
+    }
+  }
+
+  removeCachedProjectEntry(userId, projectId)
+}
+
 export async function reanalyzeUserProject(
   userId,
   project,
@@ -766,7 +987,7 @@ export async function reanalyzeUserProject(
   const aiResult = await adapters.aiAgent.reanalyzeProject(project, {
     preserveUserEdits: true,
     generateImages: true,
-    resolveOnStage: 'new_request',
+    resolveOnStage: 'project_brief',
     signal,
     onError,
     onProgress: (partialProject, jobMeta) => {

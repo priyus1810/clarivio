@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { DualProgressBar } from '../components/common/DualProgressBar'
 import {
   CheckIcon,
@@ -13,15 +13,6 @@ import {
 import { ACCENT_PRESETS, DEFAULT_APPEARANCE, useTheme } from '../context/useTheme'
 import { clarivioSettingsApi } from '../services/backendAdapter'
 
-const LANGUAGE_OPTIONS = [
-  'English',
-  'Spanish',
-  'French',
-  'German',
-  'Hindi',
-  'Tamil',
-]
-
 const RESPONSE_STYLES = [
   { id: 'Professional', label: 'Professional', hint: 'Structured, client-ready freelancer tone' },
   { id: 'Friendly', label: 'Friendly', hint: 'Approachable and collaborative phrasing' },
@@ -29,17 +20,9 @@ const RESPONSE_STYLES = [
   { id: 'Creative', label: 'Creative', hint: 'Idea-rich design & strategy exploration' },
 ]
 
-const RESPONSE_LENGTHS = [
-  { id: 'Short', label: 'Short', hint: 'Tight bullet summaries' },
-  { id: 'Balanced', label: 'Balanced', hint: 'Clear concise points & context' },
-  { id: 'Detailed', label: 'Detailed', hint: 'Comprehensive breakdowns' },
-]
-
 const DEFAULT_AI_PREFS = {
   responseStyle: 'Professional',
   creativityLevel: 0.3,
-  responseLength: 'Balanced',
-  preferredLanguage: 'English',
   modelName: 'qwen3.5:4b',
   contextAwareness: true,
   rememberPreviousMessages: true,
@@ -51,10 +34,15 @@ const DEFAULT_AI_PREFS = {
 const SETTINGS_TABS = [
   { id: 'account', label: 'Account Settings' },
   { id: 'ai', label: 'AI Preferences' },
-  { id: 'appearance', label: 'Appearance' },
+  { id: 'customization', label: 'Customization & Connectivity' },
   { id: 'storage', label: 'Data & Storage' },
-  { id: 'integrations', label: 'Integrations' },
 ]
+
+function normalizeSettingsTab(tab, hasUser) {
+  if (tab === 'appearance' || tab === 'integrations') return 'customization'
+  if (tab && SETTINGS_TABS.some((item) => item.id === tab)) return tab
+  return hasUser ? 'account' : 'customization'
+}
 
 function formatBytes(bytes = 0) {
   const num = Number(bytes) || 0
@@ -197,6 +185,7 @@ function ToggleRow({ id, label, description, checked, onChange, disabled = false
 
 export function SettingsPage({
   user,
+  projects = [],
   onUpdateUser,
   onRefreshProjects,
   onLogOut,
@@ -207,14 +196,13 @@ export function SettingsPage({
   const {
     theme,
     themeMode,
-    systemScheme,
     appearance,
     setAppearance,
     resetAppearance,
   } = useTheme()
 
   const [activeTab, setActiveTab] = useState(
-    () => initialTab || (user?.userId ? 'account' : 'appearance')
+    () => normalizeSettingsTab(initialTab, Boolean(user?.userId))
   )
 
   // Section 1: Account state
@@ -234,14 +222,11 @@ export function SettingsPage({
   const [showPasswords, setShowPasswords] = useState(false)
   const [passwordSaving, setPasswordSaving] = useState(false)
   const [passwordFeedback, setPasswordFeedback] = useState({ type: '', text: '' })
-  const [isExportingAccount, setIsExportingAccount] = useState(false)
 
   // Section 2: AI preferences state
   const [aiPrefs, setAiPrefs] = useState({
     ...DEFAULT_AI_PREFS,
-    preferredLanguage: user?.preferredLanguage || 'English',
   })
-  const [supportedModels, setSupportedModels] = useState(['qwen3.5:4b'])
   const [aiSaving, setAiSaving] = useState(false)
   const [aiFeedback, setAiFeedback] = useState({ type: '', text: '' })
 
@@ -258,7 +243,6 @@ export function SettingsPage({
   // Section 5: Integrations state
   const [integrations, setIntegrations] = useState(null)
   const [integrationsLoading, setIntegrationsLoading] = useState(false)
-  const [providerInputs, setProviderInputs] = useState({})
   const [integrationBusyId, setIntegrationBusyId] = useState(null)
   const [integrationFeedback, setIntegrationFeedback] = useState({ type: '', text: '' })
 
@@ -272,7 +256,6 @@ export function SettingsPage({
   }
 
   const userId = user?.userId || ''
-  const userPreferredLanguage = user?.preferredLanguage || 'English'
 
   const loadStorage = async () => {
     if (!userId) return
@@ -297,9 +280,6 @@ export function SettingsPage({
     try {
       const payload = await clarivioSettingsApi.getIntegrations(userId)
       setIntegrations(payload)
-      if (Array.isArray(payload?.availableModels) && payload.availableModels.length > 0) {
-        setSupportedModels(payload.availableModels)
-      }
     } catch (err) {
       setIntegrationFeedback({
         type: 'error',
@@ -321,12 +301,7 @@ export function SettingsPage({
           setAiPrefs({
             ...DEFAULT_AI_PREFS,
             ...prefs.ai,
-            preferredLanguage:
-              userPreferredLanguage || prefs.ai.preferredLanguage || 'English',
           })
-        }
-        if (Array.isArray(prefs.supportedModels) && prefs.supportedModels.length > 0) {
-          setSupportedModels(prefs.supportedModels)
         }
         if (prefs.appearance) {
           setAppearance(prefs.appearance)
@@ -339,14 +314,40 @@ export function SettingsPage({
     return () => {
       ignore = true
     }
-  }, [userId, userPreferredLanguage, setAppearance])
+  }, [userId, setAppearance])
+
+  const integrationsFetchedRef = useRef('')
+
+  useEffect(() => {
+    if (!userId || activeTab !== 'customization') return
+    if (integrationsFetchedRef.current === userId) return
+    integrationsFetchedRef.current = userId
+    let ignore = false
+    clarivioSettingsApi
+      .getIntegrations(userId)
+      .then((payload) => {
+        if (!ignore) setIntegrations(payload)
+      })
+      .catch((err) => {
+        if (!ignore) {
+          setIntegrationFeedback({
+            type: 'error',
+            text: err?.message || 'Unable to inspect integration status.',
+          })
+        }
+      })
+    return () => {
+      ignore = true
+    }
+  }, [userId, activeTab])
 
   const handleSelectTab = (tabId) => {
     setActiveTab(tabId)
     if (tabId === 'storage' && !storageSummary) {
       void loadStorage()
     }
-    if (tabId === 'integrations' && !integrations) {
+    if (tabId === 'customization' && userId && !integrations) {
+      integrationsFetchedRef.current = userId
       void loadIntegrations()
     }
   }
@@ -392,7 +393,6 @@ export function SettingsPage({
         email: email.trim(),
         contactNumber: contactNumber.trim(),
         profilePicture,
-        preferredLanguage: aiPrefs.preferredLanguage,
         themePreference: themeMode,
       })
       setAccountFeedback({ type: 'success', text: 'Account profile saved.' })
@@ -460,34 +460,6 @@ export function SettingsPage({
     }
   }
 
-  const handleExportAccount = async () => {
-    if (!user?.userId) return
-    setIsExportingAccount(true)
-    setAccountFeedback({ type: '', text: '' })
-    try {
-      const data = await clarivioSettingsApi.exportAccountData(user.userId)
-      const blob = new Blob([JSON.stringify(data, null, 2)], {
-        type: 'application/json',
-      })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `clarivio-account-${user.username || user.userId}.json`
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      URL.revokeObjectURL(url)
-      notifyUser('success', 'Account data exported.', setAccountFeedback)
-    } catch (err) {
-      setAccountFeedback({
-        type: 'error',
-        text: err?.message || 'Unable to export account data.',
-      })
-    } finally {
-      setIsExportingAccount(false)
-    }
-  }
-
   // ---------------- Section 2 Handlers ----------------
   const handleSaveAiPrefs = async (event) => {
     event.preventDefault()
@@ -498,10 +470,7 @@ export function SettingsPage({
       const saved = await clarivioSettingsApi.savePreferences(user.userId, {
         ai: aiPrefs,
       })
-      if (saved?.ai) setAiPrefs(saved.ai)
-      if (aiPrefs.preferredLanguage !== user?.preferredLanguage) {
-        await onUpdateUser({ preferredLanguage: aiPrefs.preferredLanguage })
-      }
+      if (saved?.ai) setAiPrefs((prev) => ({ ...prev, ...saved.ai }))
       notifyUser('success', 'AI preferences saved to your account.', setAiFeedback)
     } catch (err) {
       setAiFeedback({
@@ -516,14 +485,12 @@ export function SettingsPage({
   const handleResetAiPrefs = async () => {
     const defaults = {
       ...DEFAULT_AI_PREFS,
-      modelName: supportedModels[0] || DEFAULT_AI_PREFS.modelName,
     }
     setAiPrefs(defaults)
     if (!user?.userId) return
     setAiSaving(true)
     try {
       await clarivioSettingsApi.savePreferences(user.userId, { ai: defaults })
-      await onUpdateUser({ preferredLanguage: defaults.preferredLanguage })
       notifyUser('success', 'AI preferences reset to defaults.', setAiFeedback)
     } catch (err) {
       setAiFeedback({ type: 'error', text: err?.message || 'Reset failed.' })
@@ -582,61 +549,7 @@ export function SettingsPage({
     }
   }
 
-  const handleClearTempFiles = () => {
-    setConfirmDialog({
-      title: 'Clear Temporary Files',
-      message:
-        'Remove cached image downloads and temporary analysis caches? Saved projects, chat history, and custom deliverables will not be deleted.',
-      confirmLabel: 'Clear Temporary Files',
-      onExecute: async () => {
-        const res = await clarivioSettingsApi.clearTemporaryFiles(user.userId)
-        try {
-          window.localStorage.removeItem(`clarivio_projects_${user.userId}`)
-        } catch {
-          // Ignore storage restrictions
-        }
-        if (res?.storage) setStorageSummary(res.storage)
-        setBrowserBytes(getBrowserCacheByteEstimate())
-        notifyUser(
-          'success',
-          `Cleared ${res?.deletedFiles || 0} temp image(s) and ${res?.deletedCacheEntries || 0} cache entry(s) (${formatBytes(res?.freedBytes || 0)} freed).`,
-          setStorageFeedback
-        )
-      },
-    })
-  }
-
   // ---------------- Section 5 Handlers ----------------
-  const handleConnectProvider = async (providerId) => {
-    const credential = (providerInputs[providerId] || '').trim()
-    if (!credential) {
-      setIntegrationFeedback({
-        type: 'error',
-        text: 'Enter a valid credential or endpoint URL before connecting.',
-      })
-      return
-    }
-    setIntegrationBusyId(providerId)
-    setIntegrationFeedback({ type: '', text: '' })
-    try {
-      const res = await clarivioSettingsApi.connectIntegration(
-        user.userId,
-        providerId,
-        credential
-      )
-      if (res?.integrations) setIntegrations(res.integrations)
-      setProviderInputs((prev) => ({ ...prev, [providerId]: '' }))
-      notifyUser('success', 'Integration credential stored securely on server.', setIntegrationFeedback)
-    } catch (err) {
-      setIntegrationFeedback({
-        type: 'error',
-        text: err?.message || 'Unable to connect integration.',
-      })
-    } finally {
-      setIntegrationBusyId(null)
-    }
-  }
-
   const handleDisconnectProvider = (provider) => {
     setConfirmDialog({
       title: `Disconnect ${provider.name}`,
@@ -655,7 +568,122 @@ export function SettingsPage({
     })
   }
 
-  const totalStorageBytes = (storageSummary?.totalBytes || 0) + browserBytes
+  const mergedStorage = useMemo(() => {
+    const base = storageSummary || {}
+    const workspaceList = Array.isArray(projects) ? projects : []
+    const projMap = new Map()
+    for (const item of base.projects || []) {
+      if (item?.projectId) projMap.set(item.projectId, item)
+    }
+    for (const p of workspaceList) {
+      if (!p?.projectId || projMap.has(p.projectId)) continue
+      const byteSize = new TextEncoder().encode(JSON.stringify(p)).length
+      projMap.set(p.projectId, {
+        projectId: p.projectId,
+        title: p.projectTitle || 'Project Overview',
+        reportsCount: Math.max(1, Number(p.versionNumber) || 1),
+        sizeBytes: byteSize,
+      })
+    }
+    const mergedProjects = Array.from(projMap.values())
+
+    const chatMap = new Map()
+    for (const c of base.chatThreads || []) {
+      if (c?.projectId) chatMap.set(c.projectId, c)
+    }
+    for (const p of workspaceList) {
+      if (!p?.projectId || chatMap.has(p.projectId)) continue
+      if (p.originalClientMessage || (Array.isArray(p.clientRequests) && p.clientRequests.length > 0)) {
+        chatMap.set(p.projectId, {
+          projectId: p.projectId,
+          title: p.projectTitle || 'Project Overview',
+          messagesCount: Math.max(1, Array.isArray(p.clientRequests) ? p.clientRequests.length : 1),
+        })
+      }
+    }
+    const mergedChats = Array.from(chatMap.values())
+
+    const attMap = new Map()
+    for (const a of base.attachments || []) {
+      attMap.set(`${a.projectId}:${a.id || a.name}`, a)
+    }
+    for (const p of workspaceList) {
+      for (const a of p.attachments || []) {
+        const key = `${p.projectId}:${a.id || a.name}`
+        if (!attMap.has(key)) {
+          attMap.set(key, {
+            id: a.id || a.name,
+            name: a.name,
+            projectId: p.projectId,
+            projectTitle: p.projectTitle || 'Project Overview',
+            sizeBytes: Number(a.size) || 0,
+          })
+        }
+      }
+    }
+    const mergedAttachments = Array.from(attMap.values())
+
+    const imgMap = new Map()
+    for (const img of base.generatedImages || []) {
+      imgMap.set(`${img.projectId}:${img.filename}`, img)
+    }
+    for (const p of workspaceList) {
+      const visuals = p.visualResources?.moodboards || []
+      visuals.forEach((m, idx) => {
+        const url = m?.imageUrl || m?.thumbnailUrl || ''
+        if (!url) return
+        const filename = m?.title || m?.conceptId || `concept_${idx + 1}`
+        const key = `${p.projectId}:${filename}`
+        if (!imgMap.has(key)) {
+          imgMap.set(key, {
+            projectId: p.projectId,
+            projectTitle: p.projectTitle || 'Project Overview',
+            filename,
+            previewUrl: url,
+            sizeBytes: Number(m?.imageBytes) || 0,
+            isWorkspaceDerived: true,
+          })
+        }
+      })
+    }
+    const mergedImages = Array.from(imgMap.values())
+
+    const projBytes = Math.max(
+      Number(base.breakdown?.projectsBytes) || 0,
+      mergedProjects.reduce((acc, item) => acc + (Number(item.sizeBytes) || 0), 0)
+    )
+    const attBytes = Math.max(
+      Number(base.breakdown?.attachmentsBytes) || 0,
+      mergedAttachments.reduce((acc, item) => acc + (Number(item.sizeBytes) || 0), 0)
+    )
+    const imgBytes = Number(base.breakdown?.generatedImagesBytes) || 0
+    const tempBytes = Number(base.breakdown?.temporaryCacheBytes) || 0
+    const totalWorkspaceBytes = projBytes + attBytes + imgBytes + tempBytes
+
+    return {
+      ...base,
+      projects: mergedProjects,
+      chatThreads: mergedChats,
+      attachments: mergedAttachments,
+      generatedImages: mergedImages,
+      totalBytes: Math.max(Number(base.totalBytes) || 0, totalWorkspaceBytes),
+      breakdown: {
+        ...(base.breakdown || {}),
+        projectsBytes: projBytes,
+        attachmentsBytes: attBytes,
+        generatedImagesBytes: imgBytes,
+        temporaryCacheBytes: tempBytes,
+      },
+      capacity: base.capacity
+        ? {
+            ...base.capacity,
+            usedBytes: Math.max(Number(base.capacity.usedBytes) || 0, totalWorkspaceBytes + browserBytes),
+          }
+        : null,
+    }
+  }, [storageSummary, projects, browserBytes])
+
+  const totalStorageBytes = (mergedStorage?.totalBytes || 0) + browserBytes
   const isGuestAccount = Boolean(user?.isGuest || user?.userId === 'guest')
 
   return (
@@ -668,7 +696,7 @@ export function SettingsPage({
           Settings
         </h1>
         <p className="mt-1.5 text-sm text-ink-muted">
-          Manage your profile, AI behavior, workspace appearance, storage usage, and connected services.
+          Manage your profile, AI behavior, workspace customization, connectivity, and storage usage.
         </p>
       </header>
 
@@ -700,13 +728,13 @@ export function SettingsPage({
       </nav>
 
       <div className="flex-1 space-y-6">
-        {!userId && activeTab !== 'appearance' && (
+        {!userId && activeTab !== 'customization' && (
           <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
             <h2 className="font-serif text-2xl font-medium text-ink">
               Sign in required
             </h2>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-muted">
-              Appearance settings apply immediately in your browser. Log in or start a workspace session to manage Account Settings, AI Preferences, Data &amp; Storage, and Integrations.
+              Appearance settings under Customization &amp; Connectivity apply immediately in your browser. Log in or start a workspace session to manage Account Settings, AI Preferences, Data &amp; Storage, and connected integrations.
             </p>
             {onNavigateAuth && (
               <div className="mt-4 flex flex-wrap gap-3">
@@ -1014,7 +1042,7 @@ export function SettingsPage({
                 Account Management
               </h3>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Export your stored profile and project archive, sign out, or permanently remove a registered account.
+                Sign out or permanently remove a registered account.
               </p>
 
               <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-cream-elevated p-4">
@@ -1030,15 +1058,6 @@ export function SettingsPage({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    disabled={isExportingAccount}
-                    onClick={handleExportAccount}
-                    className="rounded-full border border-line-strong bg-offwhite px-4 py-2 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
-                  >
-                    {isExportingAccount ? 'Exporting...' : 'Export Account Data'}
-                  </button>
-
                   {onLogOut && (
                     <button
                       type="button"
@@ -1090,7 +1109,7 @@ export function SettingsPage({
                 AI Preferences
               </h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Configure response style, creativity balance, length, language, supported local model, and context behavior.
+                Configure response style, creativity balance, and context behavior.
               </p>
             </div>
 
@@ -1140,129 +1159,38 @@ export function SettingsPage({
                 </div>
               </div>
 
-              {/* Creativity Level & Response Length */}
-              <div className="grid gap-6 lg:grid-cols-2">
-                <div className="rounded-xl border border-line bg-cream-elevated p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="ai-creativity-range"
-                      className="text-xs font-medium tracking-wide text-ink-muted uppercase"
-                    >
-                      Creativity Level
-                    </label>
-                    <span className="rounded-full bg-offwhite px-2.5 py-0.5 text-xs font-semibold text-burgundy">
-                      {Number(aiPrefs.creativityLevel).toFixed(1)}
-                    </span>
-                  </div>
-                  <input
-                    id="ai-creativity-range"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.1"
-                    value={aiPrefs.creativityLevel}
-                    onChange={(e) =>
-                      setAiPrefs((prev) => ({
-                        ...prev,
-                        creativityLevel: Number(e.target.value),
-                      }))
-                    }
-                    className="mt-3 w-full cursor-pointer accent-burgundy"
-                  />
-                  <div className="mt-1.5 flex justify-between text-[11px] text-ink-muted">
-                    <span>0.0 · Strict Factual</span>
-                    <span>0.3 · Balanced</span>
-                    <span>1.0 · Expressive</span>
-                  </div>
-                </div>
-
-                <div>
-                  <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
-                    Response Length
+              {/* Creativity Level */}
+              <div className="rounded-xl border border-line bg-cream-elevated p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="ai-creativity-range"
+                    className="text-xs font-medium tracking-wide text-ink-muted uppercase"
+                  >
+                    Creativity Level
+                  </label>
+                  <span className="rounded-full bg-offwhite px-2.5 py-0.5 text-xs font-semibold text-burgundy">
+                    {Number(aiPrefs.creativityLevel).toFixed(1)}
                   </span>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {RESPONSE_LENGTHS.map((lenOpt) => {
-                      const active = aiPrefs.responseLength === lenOpt.id
-                      return (
-                        <button
-                          key={lenOpt.id}
-                          type="button"
-                          onClick={() =>
-                            setAiPrefs((prev) => ({ ...prev, responseLength: lenOpt.id }))
-                          }
-                          className={`rounded-xl border p-3 text-left transition-colors ${
-                            active
-                              ? 'border-burgundy bg-burgundy text-burgundy-contrast'
-                              : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{lenOpt.label}</div>
-                          <div
-                            className={`mt-0.5 text-[10px] ${
-                              active ? 'text-burgundy-contrast/85' : 'text-ink-muted'
-                            }`}
-                          >
-                            {lenOpt.hint}
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
                 </div>
-              </div>
-
-              {/* Language & Supported AI Model */}
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="settings-language"
-                    className="mb-1.5 block text-xs font-medium tracking-wide text-ink-muted uppercase"
-                  >
-                    Preferred Language
-                  </label>
-                  <select
-                    id="settings-language"
-                    value={aiPrefs.preferredLanguage}
-                    onChange={(e) =>
-                      setAiPrefs((prev) => ({
-                        ...prev,
-                        preferredLanguage: e.target.value,
-                      }))
-                    }
-                    className="w-full rounded-xl border border-line-strong bg-cream-elevated px-3.5 py-2.5 text-sm text-ink focus:border-burgundy focus:outline-none"
-                  >
-                    {LANGUAGE_OPTIONS.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="settings-ai-model"
-                    className="mb-1.5 block text-xs font-medium tracking-wide text-ink-muted uppercase"
-                  >
-                    Supported AI Model
-                  </label>
-                  <select
-                    id="settings-ai-model"
-                    value={aiPrefs.modelName}
-                    onChange={(e) =>
-                      setAiPrefs((prev) => ({ ...prev, modelName: e.target.value }))
-                    }
-                    className="w-full rounded-xl border border-line-strong bg-cream-elevated px-3.5 py-2.5 text-sm text-ink focus:border-burgundy focus:outline-none"
-                  >
-                    {supportedModels.map((modelId) => (
-                      <option key={modelId} value={modelId}>
-                        {modelId} (Installed in Ollama)
-                      </option>
-                    ))}
-                  </select>
-                  <p className="mt-1 text-[11px] text-ink-muted">
-                    Only models currently installed and verified on your local Ollama instance appear here.
-                  </p>
+                <input
+                  id="ai-creativity-range"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.1"
+                  value={aiPrefs.creativityLevel}
+                  onChange={(e) =>
+                    setAiPrefs((prev) => ({
+                      ...prev,
+                      creativityLevel: Number(e.target.value),
+                    }))
+                  }
+                  className="mt-3 w-full cursor-pointer accent-burgundy"
+                />
+                <div className="mt-1.5 flex justify-between text-[11px] text-ink-muted">
+                  <span>0.0 · Strict Factual</span>
+                  <span>0.3 · Balanced</span>
+                  <span>1.0 · Expressive</span>
                 </div>
               </div>
 
@@ -1341,123 +1269,111 @@ export function SettingsPage({
           </section>
         )}
 
-        {/* ==================== 3. APPEARANCE ==================== */}
-        {activeTab === 'appearance' && (
-          <section
+        {/* ==================== 3. CUSTOMIZATION & CONNECTIVITY ==================== */}
+        {activeTab === 'customization' && (
+          <div
             role="tabpanel"
-            aria-label="Appearance"
-            className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8"
+            aria-label="Customization & Connectivity"
+            className="space-y-6"
           >
-            <div className="border-b border-line pb-4">
-              <h2 className="font-serif text-2xl font-medium text-ink">
-                Appearance
-              </h2>
-              <p className="mt-0.5 text-xs text-ink-muted">
-                Customize color scheme, accent palette, typography scale, density, and motion across Clarivio.
-              </p>
-            </div>
-
-            <div className="mt-5 space-y-6">
-              {appearanceFeedback.text && (
-                <p
-                  role={appearanceFeedback.type === 'error' ? 'alert' : 'status'}
-                  className={`rounded-xl border px-4 py-2.5 text-xs ${
-                    appearanceFeedback.type === 'error'
-                      ? 'border-burgundy-border bg-burgundy-soft text-burgundy'
-                      : 'border-line-strong bg-champagne/60 text-ink'
-                  }`}
-                >
-                  {appearanceFeedback.text}
+            <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
+              <div className="border-b border-line pb-4">
+                <h2 className="font-serif text-2xl font-medium text-ink">
+                  Appearance
+                </h2>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  Customize color scheme, accent palette, and font size across Clarivio.
                 </p>
-              )}
-
-              {/* Theme Mode: Light, Dark, System Default */}
-              <div>
-                <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
-                  Color Theme ({theme === 'dark' ? 'Dark Active' : 'Light Active'})
-                </span>
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <button
-                    type="button"
-                    onClick={() => persistAppearancePatch({ themeMode: 'light' })}
-                    className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors ${
-                      themeMode === 'light'
-                        ? 'border-burgundy bg-burgundy text-burgundy-contrast'
-                        : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                    }`}
-                  >
-                    <SunIcon className="h-4 w-4" />
-                    <span>Light Mode</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => persistAppearancePatch({ themeMode: 'dark' })}
-                    className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors ${
-                      themeMode === 'dark'
-                        ? 'border-burgundy bg-burgundy text-burgundy-contrast'
-                        : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                    }`}
-                  >
-                    <MoonIcon className="h-4 w-4" />
-                    <span>Dark Mode</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => persistAppearancePatch({ themeMode: 'system' })}
-                    className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors ${
-                      themeMode === 'system'
-                        ? 'border-burgundy bg-burgundy text-burgundy-contrast'
-                        : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                    }`}
-                  >
-                    <span>System Default ({systemScheme === 'dark' ? 'Dark' : 'Light'})</span>
-                  </button>
-                </div>
               </div>
 
-              {/* Accent Color Selection */}
-              <div>
-                <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
-                  Accent Color
-                </span>
-                <div className="flex flex-wrap gap-3">
-                  {ACCENT_PRESETS.map((preset) => {
-                    const active =
-                      (appearance.accentColor || '#6d1f35').toLowerCase() ===
-                      preset.hex.toLowerCase()
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => persistAppearancePatch({ accentColor: preset.hex })}
-                        className={`inline-flex items-center gap-2.5 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors ${
-                          active
-                            ? 'border-burgundy bg-burgundy-soft text-ink'
-                            : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                        }`}
-                      >
-                        <span
-                          className="h-4 w-4 rounded-full border border-black/15"
-                          style={{ backgroundColor: preset.hex }}
-                          aria-hidden="true"
-                        />
-                        <span>{preset.label}</span>
-                        {active && <CheckIcon className="h-3.5 w-3.5 text-burgundy" />}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
+              <div className="mt-5 space-y-6">
+                {appearanceFeedback.text && (
+                  <p
+                    role={appearanceFeedback.type === 'error' ? 'alert' : 'status'}
+                    className={`rounded-xl border px-4 py-2.5 text-xs ${
+                      appearanceFeedback.type === 'error'
+                        ? 'border-burgundy-border bg-burgundy-soft text-burgundy'
+                        : 'border-line-strong bg-champagne/60 text-ink'
+                    }`}
+                  >
+                    {appearanceFeedback.text}
+                  </p>
+                )}
 
-              {/* Font Size & Interface Density */}
-              <div className="grid gap-6 sm:grid-cols-2">
+                {/* Theme Mode: Light, Dark */}
+                <div>
+                  <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
+                    Color Theme ({theme === 'dark' ? 'Dark Active' : 'Light Active'})
+                  </span>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() => persistAppearancePatch({ themeMode: 'light' })}
+                      className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors ${
+                        themeMode === 'light'
+                          ? 'border-burgundy bg-burgundy text-burgundy-contrast'
+                          : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
+                      }`}
+                    >
+                      <SunIcon className="h-4 w-4" />
+                      <span>Light Mode</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => persistAppearancePatch({ themeMode: 'dark' })}
+                      className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors ${
+                        themeMode === 'dark'
+                          ? 'border-burgundy bg-burgundy text-burgundy-contrast'
+                          : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
+                      }`}
+                    >
+                      <MoonIcon className="h-4 w-4" />
+                      <span>Dark Mode</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Accent Color Selection */}
+                <div>
+                  <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
+                    Accent Color
+                  </span>
+                  <div className="flex flex-wrap gap-3">
+                    {ACCENT_PRESETS.map((preset) => {
+                      const active =
+                        (appearance.accentColor || '#6d1f35').toLowerCase() ===
+                        preset.hex.toLowerCase()
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => persistAppearancePatch({ accentColor: preset.hex })}
+                          className={`inline-flex items-center gap-2.5 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors ${
+                            active
+                              ? 'border-burgundy bg-burgundy-soft text-ink'
+                              : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
+                          }`}
+                        >
+                          <span
+                            className="h-4 w-4 rounded-full border border-black/15"
+                            style={{ backgroundColor: preset.hex }}
+                            aria-hidden="true"
+                          />
+                          <span>{preset.label}</span>
+                          {active && <CheckIcon className="h-3.5 w-3.5 text-burgundy" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* Font Size */}
                 <div>
                   <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
                     Font Size
                   </span>
-                  <div className="grid grid-cols-3 gap-2.5">
+                  <div className="grid max-w-md grid-cols-3 gap-2.5">
                     {[
                       { id: 'small', label: 'Small' },
                       { id: 'medium', label: 'Medium' },
@@ -1482,70 +1398,131 @@ export function SettingsPage({
                   </div>
                 </div>
 
-                <div>
-                  <span className="mb-2 block text-xs font-medium tracking-wide text-ink-muted uppercase">
-                    Interface Density
-                  </span>
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {[
-                      { id: 'compact', label: 'Compact' },
-                      { id: 'comfortable', label: 'Comfortable' },
-                      { id: 'spacious', label: 'Spacious' },
-                    ].map((opt) => {
-                      const active = appearance.interfaceDensity === opt.id
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() =>
-                            persistAppearancePatch({ interfaceDensity: opt.id })
-                          }
-                          className={`rounded-xl border px-3 py-2.5 text-xs font-medium transition-colors ${
-                            active
-                              ? 'border-burgundy bg-burgundy text-burgundy-contrast'
-                              : 'border-line bg-cream-elevated text-ink hover:bg-champagne'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+                <div className="flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
+                  <button
+                    type="button"
+                    disabled={appearanceSaving}
+                    onClick={handleResetAppearance}
+                    className="rounded-full border border-line-strong bg-cream-elevated px-4 py-2 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
+                  >
+                    Reset to Default Theme
+                  </button>
+                  <button
+                    type="button"
+                    disabled={appearanceSaving}
+                    onClick={() => persistAppearancePatch({}, 'Appearance preferences saved.')}
+                    className="rounded-full bg-burgundy px-6 py-2 text-xs font-medium text-burgundy-contrast hover:bg-burgundy-hover disabled:opacity-55 sm:text-sm"
+                  >
+                    {appearanceSaving ? 'Saving...' : 'Save Changes'}
+                  </button>
                 </div>
               </div>
+            </section>
 
-              {/* Animation Preferences */}
-              <ToggleRow
-                id="toggle-reduce-motion"
-                label="Reduce interface animations & floating motion"
-                description="Minimizes decorative background drift and page transitions for focus or accessibility."
-                checked={appearance.reduceAnimations}
-                disabled={appearanceSaving}
-                onChange={(val) =>
-                  persistAppearancePatch({ reduceAnimations: val }, 'Motion preference updated.')
-                }
-              />
+            {!userId ? (
+              <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
+                <h3 className="font-serif text-xl font-medium text-ink">
+                  Connected Applications
+                </h3>
+                <p className="mt-1.5 text-sm leading-relaxed text-ink-muted">
+                  Log in or start a workspace session to inspect live AI runtimes and connected workspace integrations.
+                </p>
+                {onNavigateAuth && (
+                  <div className="mt-4 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => onNavigateAuth('login')}
+                      className="rounded-full bg-burgundy px-5 py-2 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover"
+                    >
+                      Log In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateAuth('signup')}
+                      className="rounded-full border border-line-strong bg-cream-elevated px-5 py-2 text-sm font-medium text-ink transition-colors hover:bg-champagne"
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                )}
+              </section>
+            ) : (
+              <>
+                {integrationFeedback.text && (
+                  <p
+                    role={integrationFeedback.type === 'error' ? 'alert' : 'status'}
+                    className={`rounded-xl border px-4 py-2.5 text-xs ${
+                      integrationFeedback.type === 'error'
+                        ? 'border-burgundy-border bg-burgundy-soft text-burgundy'
+                        : 'border-line-strong bg-champagne/60 text-ink'
+                    }`}
+                  >
+                    {integrationFeedback.text}
+                  </p>
+                )}
 
-              <div className="flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
-                <button
-                  type="button"
-                  disabled={appearanceSaving}
-                  onClick={handleResetAppearance}
-                  className="rounded-full border border-line-strong bg-cream-elevated px-4 py-2 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
-                >
-                  Reset to Default Theme
-                </button>
-                <button
-                  type="button"
-                  disabled={appearanceSaving}
-                  onClick={() => persistAppearancePatch({}, 'Appearance preferences saved.')}
-                  className="rounded-full bg-burgundy px-6 py-2 text-xs font-medium text-burgundy-contrast hover:bg-burgundy-hover disabled:opacity-55 sm:text-sm"
-                >
-                  {appearanceSaving ? 'Saving...' : 'Save Changes'}
-                </button>
-              </div>
-            </div>
-          </section>
+                {/* Connected Applications */}
+                <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
+                    <div>
+                      <h2 className="font-serif text-2xl font-medium text-ink">
+                        Connected Applications
+                      </h2>
+                      <p className="mt-0.5 text-xs text-ink-muted">
+                        Live backend runtimes and authenticated provider keys active on your server.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={integrationsLoading}
+                      onClick={loadIntegrations}
+                      className="rounded-full border border-line-strong bg-cream-elevated px-4 py-1.5 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
+                    >
+                      {integrationsLoading ? 'Checking...' : 'Refresh Status'}
+                    </button>
+                  </div>
+
+                  <div className="mt-4 space-y-2.5">
+                    {(integrations?.connectedApplications || []).map((appItem) => (
+                      <div
+                        key={appItem.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-cream-elevated px-4 py-3 text-xs"
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-medium text-ink">{appItem.name}</span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
+                                appItem.status === 'connected'
+                                  ? 'border border-burgundy-border bg-burgundy-soft text-burgundy'
+                                  : 'border border-line bg-offwhite text-ink-muted'
+                              }`}
+                            >
+                              {appItem.status === 'connected' ? 'Connected' : 'Offline'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-ink-muted">
+                            {appItem.type} · {appItem.detail}
+                          </p>
+                        </div>
+
+                        {appItem.canDisconnect && (
+                          <button
+                            type="button"
+                            disabled={integrationBusyId === appItem.id}
+                            onClick={() => handleDisconnectProvider(appItem)}
+                            className="rounded-full border border-burgundy-border bg-burgundy-soft px-3.5 py-1.5 text-xs font-medium text-burgundy hover:bg-burgundy hover:text-burgundy-contrast"
+                          >
+                            Disconnect
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+          </div>
         )}
 
         {/* ==================== 4. DATA & STORAGE ==================== */}
@@ -1570,13 +1547,6 @@ export function SettingsPage({
                   >
                     {storageLoading ? 'Scanning...' : 'Refresh Usage'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleClearTempFiles}
-                    className="rounded-full bg-burgundy px-4 py-1.5 text-xs font-medium text-burgundy-contrast hover:bg-burgundy-hover"
-                  >
-                    Clear Temporary Files
-                  </button>
                 </div>
               </div>
 
@@ -1595,7 +1565,7 @@ export function SettingsPage({
 
               {/* Storage Usage Indicator */}
               {(() => {
-                const cap = storageSummary?.capacity
+                const cap = mergedStorage?.capacity
                 const hasRealCapacity =
                   typeof cap?.totalBytes === 'number' &&
                   cap.totalBytes > 0 &&
@@ -1611,7 +1581,7 @@ export function SettingsPage({
 
                 return (
                   <div className="mt-5 rounded-xl border border-line bg-cream-elevated p-4 sm:p-5">
-                    {!storageSummary ? (
+                    {!storageSummary && !mergedStorage?.projects?.length ? (
                       <div className="rounded-lg border border-dashed border-line-strong bg-offwhite px-4 py-5 text-center text-xs text-ink-muted">
                         {storageLoading
                           ? 'Loading live storage usage from backend...'
@@ -1663,31 +1633,31 @@ export function SettingsPage({
                       </div>
                     )}
 
-                    {storageSummary && (
+                    {(storageSummary || mergedStorage?.projects?.length > 0) && (
                       <div className="mt-4 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
                         <div className="rounded-lg border border-line bg-offwhite px-3 py-2">
                           <span className="text-ink-muted">Projects &amp; Reports</span>
                           <div className="mt-0.5 font-semibold text-ink">
-                            {formatBytes(storageSummary?.breakdown?.projectsBytes)}
+                            {formatBytes(mergedStorage?.breakdown?.projectsBytes)}
                           </div>
                         </div>
                         <div className="rounded-lg border border-line bg-offwhite px-3 py-2">
                           <span className="text-ink-muted">Uploaded Files</span>
                           <div className="mt-0.5 font-semibold text-ink">
-                            {formatBytes(storageSummary?.breakdown?.attachmentsBytes)}
+                            {formatBytes(mergedStorage?.breakdown?.attachmentsBytes)}
                           </div>
                         </div>
                         <div className="rounded-lg border border-line bg-offwhite px-3 py-2">
                           <span className="text-ink-muted">Generated Images</span>
                           <div className="mt-0.5 font-semibold text-ink">
-                            {formatBytes(storageSummary?.breakdown?.generatedImagesBytes)}
+                            {formatBytes(mergedStorage?.breakdown?.generatedImagesBytes)}
                           </div>
                         </div>
                         <div className="rounded-lg border border-line bg-offwhite px-3 py-2">
                           <span className="text-ink-muted">Temporary + Browser Cache</span>
                           <div className="mt-0.5 font-semibold text-ink">
                             {formatBytes(
-                              (storageSummary?.breakdown?.temporaryCacheBytes || 0) + browserBytes
+                              (mergedStorage?.breakdown?.temporaryCacheBytes || 0) + browserBytes
                             )}
                           </div>
                         </div>
@@ -1701,15 +1671,15 @@ export function SettingsPage({
               <div className="mt-6 grid gap-6 lg:grid-cols-2">
                 <div className="space-y-2.5">
                   <h3 className="font-serif text-lg font-medium text-ink">
-                    Saved Projects ({storageSummary?.projects?.length || 0})
+                    Saved Projects ({mergedStorage?.projects?.length || 0})
                   </h3>
-                  {!storageSummary?.projects?.length ? (
+                  {!mergedStorage?.projects?.length ? (
                     <p className="rounded-xl border border-line bg-cream-elevated p-4 text-xs text-ink-muted">
                       No saved projects in storage.
                     </p>
                   ) : (
                     <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
-                      {storageSummary.projects.map((p) => (
+                      {mergedStorage.projects.map((p) => (
                         <div
                           key={p.projectId}
                           className="flex items-center justify-between gap-2 rounded-xl border border-line bg-cream-elevated px-3.5 py-2.5 text-xs"
@@ -1728,12 +1698,39 @@ export function SettingsPage({
                                 message: `Permanently delete "${p.title}" including reports and generated images?`,
                                 confirmLabel: 'Delete Project',
                                 onExecute: async () => {
-                                  const res = await clarivioSettingsApi.deleteProject(
-                                    user.userId,
-                                    p.projectId
-                                  )
-                                  if (res?.storage) setStorageSummary(res.storage)
-                                  await onRefreshProjects?.()
+                                  let res = null
+                                  try {
+                                    res = await clarivioSettingsApi.deleteProject(
+                                      user.userId,
+                                      p.projectId
+                                    )
+                                  } catch (err) {
+                                    if (err?.status !== 404) throw err
+                                  }
+                                  if (res?.storage) {
+                                    setStorageSummary(res.storage)
+                                  } else {
+                                    setStorageSummary((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            projects: (prev.projects || []).filter(
+                                              (item) => item.projectId !== p.projectId
+                                            ),
+                                            chatThreads: (prev.chatThreads || []).filter(
+                                              (item) => item.projectId !== p.projectId
+                                            ),
+                                            attachments: (prev.attachments || []).filter(
+                                              (item) => item.projectId !== p.projectId
+                                            ),
+                                            generatedImages: (prev.generatedImages || []).filter(
+                                              (item) => item.projectId !== p.projectId
+                                            ),
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  await onRefreshProjects?.({ deletedProjectId: p.projectId })
                                   notifyUser('success', `Deleted "${p.title}".`, setStorageFeedback)
                                 },
                               })
@@ -1750,15 +1747,15 @@ export function SettingsPage({
 
                 <div className="space-y-2.5">
                   <h3 className="font-serif text-lg font-medium text-ink">
-                    Chat History Management ({storageSummary?.chatThreads?.length || 0})
+                    Chat History Management ({mergedStorage?.chatThreads?.length || 0})
                   </h3>
-                  {!storageSummary?.chatThreads?.length ? (
+                  {!mergedStorage?.chatThreads?.length ? (
                     <p className="rounded-xl border border-line bg-cream-elevated p-4 text-xs text-ink-muted">
                       No client message threads stored.
                     </p>
                   ) : (
                     <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
-                      {storageSummary.chatThreads.map((chat) => (
+                      {mergedStorage.chatThreads.map((chat) => (
                         <div
                           key={chat.projectId}
                           className="flex items-center justify-between gap-2 rounded-xl border border-line bg-cream-elevated px-3.5 py-2.5 text-xs"
@@ -1777,12 +1774,32 @@ export function SettingsPage({
                                 message: `Clear stored client messages for "${chat.title}" while keeping the latest report structure?`,
                                 confirmLabel: 'Clear Chat',
                                 onExecute: async () => {
-                                  const res = await clarivioSettingsApi.clearChatHistory(
-                                    user.userId,
-                                    chat.projectId
-                                  )
-                                  if (res?.storage) setStorageSummary(res.storage)
-                                  await onRefreshProjects?.()
+                                  let res = null
+                                  try {
+                                    res = await clarivioSettingsApi.clearChatHistory(
+                                      user.userId,
+                                      chat.projectId
+                                    )
+                                  } catch (err) {
+                                    if (err?.status !== 404) throw err
+                                  }
+                                  if (res?.storage) {
+                                    setStorageSummary(res.storage)
+                                  } else {
+                                    setStorageSummary((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            chatThreads: (prev.chatThreads || []).filter(
+                                              (item) => item.projectId !== chat.projectId
+                                            ),
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  await onRefreshProjects?.({
+                                    clearedChatProjectId: chat.projectId,
+                                  })
                                   notifyUser(
                                     'success',
                                     `Cleared chat messages for "${chat.title}".`,
@@ -1803,15 +1820,15 @@ export function SettingsPage({
 
                 <div className="space-y-2.5">
                   <h3 className="font-serif text-lg font-medium text-ink">
-                    Uploaded Files ({storageSummary?.attachments?.length || 0})
+                    Uploaded Files ({mergedStorage?.attachments?.length || 0})
                   </h3>
-                  {!storageSummary?.attachments?.length ? (
+                  {!mergedStorage?.attachments?.length ? (
                     <p className="rounded-xl border border-line bg-cream-elevated p-4 text-xs text-ink-muted">
                       No uploaded attachments found.
                     </p>
                   ) : (
                     <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                      {storageSummary.attachments.map((att) => (
+                      {mergedStorage.attachments.map((att) => (
                         <div
                           key={`${att.projectId}-${att.id}`}
                           className="flex items-center justify-between gap-2 rounded-xl border border-line bg-cream-elevated px-3.5 py-2.5 text-xs"
@@ -1830,13 +1847,41 @@ export function SettingsPage({
                                 message: `Remove "${att.name}" from "${att.projectTitle}"?`,
                                 confirmLabel: 'Remove File',
                                 onExecute: async () => {
-                                  const res = await clarivioSettingsApi.deleteAttachment(
-                                    user.userId,
-                                    att.projectId,
-                                    att.id
-                                  )
-                                  if (res?.storage) setStorageSummary(res.storage)
-                                  await onRefreshProjects?.()
+                                  let res = null
+                                  try {
+                                    res = await clarivioSettingsApi.deleteAttachment(
+                                      user.userId,
+                                      att.projectId,
+                                      att.id
+                                    )
+                                  } catch (err) {
+                                    if (err?.status !== 404) throw err
+                                  }
+                                  if (res?.storage) {
+                                    setStorageSummary(res.storage)
+                                  } else {
+                                    setStorageSummary((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            attachments: (prev.attachments || []).filter(
+                                              (item) =>
+                                                !(
+                                                  item.projectId === att.projectId &&
+                                                  String(item.id || item.name) === String(att.id)
+                                                )
+                                            ),
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  await onRefreshProjects?.({
+                                    removedAttachment: {
+                                      projectId: att.projectId,
+                                      attachmentId: att.id,
+                                      attachmentName: att.name,
+                                    },
+                                  })
                                   notifyUser('success', `Removed "${att.name}".`, setStorageFeedback)
                                 },
                               })
@@ -1853,15 +1898,15 @@ export function SettingsPage({
 
                 <div className="space-y-2.5">
                   <h3 className="font-serif text-lg font-medium text-ink">
-                    Generated Images ({storageSummary?.generatedImages?.length || 0})
+                    Generated Images ({mergedStorage?.generatedImages?.length || 0})
                   </h3>
-                  {!storageSummary?.generatedImages?.length ? (
+                  {!mergedStorage?.generatedImages?.length ? (
                     <p className="rounded-xl border border-line bg-cream-elevated p-4 text-xs text-ink-muted">
                       No raster images stored on disk yet.
                     </p>
                   ) : (
                     <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                      {storageSummary.generatedImages.map((img) => (
+                      {mergedStorage.generatedImages.map((img) => (
                         <div
                           key={`${img.projectId}-${img.filename}`}
                           className="flex items-center justify-between gap-2 rounded-xl border border-line bg-cream-elevated px-3.5 py-2.5 text-xs"
@@ -1869,7 +1914,8 @@ export function SettingsPage({
                           <div className="min-w-0">
                             <div className="truncate font-medium text-ink">{img.filename}</div>
                             <div className="text-[11px] text-ink-muted">
-                              {img.projectTitle} · {formatBytes(img.sizeBytes)}
+                              {img.projectTitle}
+                              {img.sizeBytes > 0 ? ` · ${formatBytes(img.sizeBytes)}` : ' · Preview ready'}
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1.5">
@@ -1881,32 +1927,58 @@ export function SettingsPage({
                             >
                               View
                             </a>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfirmDialog({
-                                  title: 'Delete Generated Image',
-                                  message: `Delete "${img.filename}" from disk storage? Curated website previews remain unaffected.`,
-                                  confirmLabel: 'Delete Image',
-                                  onExecute: async () => {
-                                    const res = await clarivioSettingsApi.deleteGeneratedImage(
-                                      user.userId,
-                                      img.projectId,
-                                      img.filename
-                                    )
-                                    if (res?.storage) setStorageSummary(res.storage)
-                                    notifyUser(
-                                      'success',
-                                      `Deleted "${img.filename}".`,
-                                      setStorageFeedback
-                                    )
-                                  },
-                                })
-                              }
-                              className="rounded-full border border-burgundy-border bg-burgundy-soft px-3 py-1 text-[11px] font-medium text-burgundy hover:bg-burgundy hover:text-burgundy-contrast"
-                            >
-                              Delete
-                            </button>
+                            {!img.isWorkspaceDerived && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDialog({
+                                    title: 'Delete Generated Image',
+                                    message: `Delete "${img.filename}" from disk storage? Curated website previews remain unaffected.`,
+                                    confirmLabel: 'Delete Image',
+                                    onExecute: async () => {
+                                      let res = null
+                                      try {
+                                        res = await clarivioSettingsApi.deleteGeneratedImage(
+                                          user.userId,
+                                          img.projectId,
+                                          img.filename
+                                        )
+                                      } catch (err) {
+                                        if (err?.status !== 404) throw err
+                                      }
+                                      if (res?.storage) {
+                                        setStorageSummary(res.storage)
+                                      } else {
+                                        setStorageSummary((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                generatedImages: (
+                                                  prev.generatedImages || []
+                                                ).filter(
+                                                  (item) =>
+                                                    !(
+                                                      item.projectId === img.projectId &&
+                                                      item.filename === img.filename
+                                                    )
+                                                ),
+                                              }
+                                            : prev
+                                        )
+                                      }
+                                      notifyUser(
+                                        'success',
+                                        `Deleted "${img.filename}".`,
+                                        setStorageFeedback
+                                      )
+                                    },
+                                  })
+                                }
+                                className="rounded-full border border-burgundy-border bg-burgundy-soft px-3 py-1 text-[11px] font-medium text-burgundy hover:bg-burgundy hover:text-burgundy-contrast"
+                              >
+                                Delete
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -1918,221 +1990,7 @@ export function SettingsPage({
           </div>
         )}
 
-        {/* ==================== 5. INTEGRATIONS ==================== */}
-        {userId && activeTab === 'integrations' && (
-          <div role="tabpanel" aria-label="Integrations" className="space-y-6">
-            {integrationFeedback.text && (
-              <p
-                role={integrationFeedback.type === 'error' ? 'alert' : 'status'}
-                className={`rounded-xl border px-4 py-2.5 text-xs ${
-                  integrationFeedback.type === 'error'
-                    ? 'border-burgundy-border bg-burgundy-soft text-burgundy'
-                    : 'border-line-strong bg-champagne/60 text-ink'
-                }`}
-              >
-                {integrationFeedback.text}
-              </p>
-            )}
-
-            {/* Connected Applications */}
-            <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-4">
-                <div>
-                  <h2 className="font-serif text-2xl font-medium text-ink">
-                    Connected Applications
-                  </h2>
-                  <p className="mt-0.5 text-xs text-ink-muted">
-                    Live backend runtimes and authenticated provider keys active on your server.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={integrationsLoading}
-                  onClick={loadIntegrations}
-                  className="rounded-full border border-line-strong bg-cream-elevated px-4 py-1.5 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
-                >
-                  {integrationsLoading ? 'Checking...' : 'Refresh Status'}
-                </button>
-              </div>
-
-              <div className="mt-4 space-y-2.5">
-                {(integrations?.connectedApplications || []).map((appItem) => (
-                  <div
-                    key={appItem.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-cream-elevated px-4 py-3 text-xs"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-ink">{appItem.name}</span>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
-                            appItem.status === 'connected'
-                              ? 'border border-burgundy-border bg-burgundy-soft text-burgundy'
-                              : 'border border-line bg-offwhite text-ink-muted'
-                          }`}
-                        >
-                          {appItem.status === 'connected' ? 'Connected' : 'Offline'}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-ink-muted">
-                        {appItem.type} · {appItem.detail}
-                      </p>
-                    </div>
-
-                    {appItem.canDisconnect && (
-                      <button
-                        type="button"
-                        disabled={integrationBusyId === appItem.id}
-                        onClick={() => handleDisconnectProvider(appItem)}
-                        className="rounded-full border border-burgundy-border bg-burgundy-soft px-3.5 py-1.5 text-xs font-medium text-burgundy hover:bg-burgundy hover:text-burgundy-contrast"
-                      >
-                        Disconnect
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* Workspace OAuth Apps (Google Drive, Gmail, GitHub, Slack) */}
-            <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
-              <div className="border-b border-line pb-4">
-                <h3 className="font-serif text-xl font-medium text-ink">
-                  Workspace Apps (OAuth)
-                </h3>
-                <p className="mt-0.5 text-xs text-ink-muted">
-                  OAuth integrations require server client IDs and callback secrets before users can connect safely.
-                </p>
-              </div>
-
-              <div className="mt-4 grid gap-4 md:grid-cols-2">
-                {(integrations?.oauthApps || []).map((appItem) => (
-                  <div
-                    key={appItem.id}
-                    className="flex flex-col justify-between rounded-xl border border-line bg-cream-elevated p-4"
-                  >
-                    <div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-serif text-lg font-medium text-ink">
-                          {appItem.name}
-                        </span>
-                        <span className="rounded-full border border-line-strong bg-offwhite px-2.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                          {appItem.statusLabel}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-                        {appItem.description}
-                      </p>
-                    </div>
-
-                    <div className="mt-4 flex items-center justify-between gap-2 border-t border-line pt-3">
-                      <span className="text-[11px] text-ink-muted">
-                        {appItem.available
-                          ? 'OAuth provider ready'
-                          : 'Unavailable until server OAuth credentials are configured'}
-                      </span>
-                      <button
-                        type="button"
-                        disabled
-                        className="rounded-full border border-line bg-offwhite px-3.5 py-1.5 text-xs font-medium text-ink-muted opacity-65"
-                      >
-                        {appItem.available ? 'Connect' : 'Coming Soon'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* Server-Side API Key Management */}
-            <section className="rounded-2xl border border-line-strong/80 bg-offwhite p-6 shadow-[0_8px_24px_rgba(26,22,21,0.04)] sm:p-8">
-              <div className="border-b border-line pb-4">
-                <h3 className="font-serif text-xl font-medium text-ink">
-                  API Key Management
-                </h3>
-                <p className="mt-0.5 text-xs text-ink-muted">
-                  API credentials are stored exclusively in backend server storage and never exposed back to the browser.
-                </p>
-              </div>
-
-              <div className="mt-4 space-y-4">
-                {(integrations?.apiProviders || []).map((provider) => (
-                  <div
-                    key={provider.id}
-                    className="rounded-xl border border-line bg-cream-elevated p-4"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="text-sm font-semibold text-ink">
-                          {provider.name}
-                        </span>
-                        <p className="mt-0.5 text-xs text-ink-muted">
-                          {provider.description}
-                        </p>
-                      </div>
-                      <span
-                        className={`rounded-full px-3 py-0.5 text-[11px] font-medium ${
-                          provider.connected
-                            ? 'border border-burgundy-border bg-burgundy-soft text-burgundy'
-                            : 'border border-line bg-offwhite text-ink-muted'
-                        }`}
-                      >
-                        {provider.connected
-                          ? `Connected (${provider.maskedCredential})`
-                          : 'Not Connected'}
-                      </span>
-                    </div>
-
-                    <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <input
-                        type={provider.inputType === 'url' ? 'url' : 'password'}
-                        value={providerInputs[provider.id] || ''}
-                        onChange={(e) =>
-                          setProviderInputs((prev) => ({
-                            ...prev,
-                            [provider.id]: e.target.value,
-                          }))
-                        }
-                        placeholder={
-                          provider.connected
-                            ? `Update ${provider.credentialLabel}`
-                            : provider.placeholder
-                        }
-                        aria-label={provider.credentialLabel}
-                        autoComplete="off"
-                        className="flex-1 rounded-xl border border-line-strong bg-offwhite px-3.5 py-2 text-xs text-ink focus:border-burgundy focus:outline-none sm:text-sm"
-                      />
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={integrationBusyId === provider.id}
-                          onClick={() => handleConnectProvider(provider.id)}
-                          className="rounded-full bg-burgundy px-4 py-2 text-xs font-medium text-burgundy-contrast hover:bg-burgundy-hover disabled:opacity-55"
-                        >
-                          {integrationBusyId === provider.id
-                            ? 'Saving...'
-                            : provider.connected
-                              ? 'Update Key'
-                              : 'Connect'}
-                        </button>
-                        {provider.connected && provider.source === 'user_saved' && (
-                          <button
-                            type="button"
-                            disabled={integrationBusyId === provider.id}
-                            onClick={() => handleDisconnectProvider(provider)}
-                            className="rounded-full border border-line-strong bg-offwhite px-4 py-2 text-xs font-medium text-ink hover:bg-champagne disabled:opacity-55"
-                          >
-                            Disconnect
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
+        {/* Integrations merged into Customization & Connectivity above */}
       </div>
 
       <ConfirmationDialog

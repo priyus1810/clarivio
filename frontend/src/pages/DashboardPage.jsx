@@ -6,9 +6,15 @@ import { getPreferredGreetingName } from '../types/models'
 const TEXT_FILE_EXTENSIONS = /\.(txt|md|markdown|csv|json|log|html|htm|xml|yaml|yml|rtf)$/i
 const MAX_READABLE_ATTACHMENT_BYTES = 256 * 1024
 
-export function DashboardPage({ user, onSubmitRequest }) {
-  const [requestText, setRequestText] = useState('')
-  const [attachedFiles, setAttachedFiles] = useState([])
+export function DashboardPage({
+  user,
+  draftText = '',
+  draftAttachments = [],
+  onDraftChange,
+  onSubmitRequest,
+}) {
+  const [requestText, setRequestText] = useState(draftText)
+  const [attachedFiles, setAttachedFiles] = useState(draftAttachments)
   const [validationError, setValidationError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submitLockRef = useRef(false)
@@ -29,7 +35,9 @@ export function DashboardPage({ user, onSubmitRequest }) {
   }
 
   const handleTextChange = (event) => {
-    setRequestText(event.target.value)
+    const nextValue = event.target.value
+    setRequestText(nextValue)
+    onDraftChange?.({ text: nextValue })
     if (validationError) setValidationError('')
     adjustTextareaHeight(event.target)
   }
@@ -60,7 +68,11 @@ export function DashboardPage({ user, onSubmitRequest }) {
           }
         })
       )
-      setAttachedFiles((prev) => [...prev, ...processed])
+      setAttachedFiles((prev) => {
+        const nextFiles = [...prev, ...processed]
+        onDraftChange?.({ attachments: nextFiles })
+        return nextFiles
+      })
     }
     event.target.value = ''
   }
@@ -79,11 +91,6 @@ export function DashboardPage({ user, onSubmitRequest }) {
         originalClientMessage: trimmedText,
         attachments: attachedFiles,
       })
-      setRequestText('')
-      setAttachedFiles([])
-      if (textareaRef.current) {
-        textareaRef.current.style.height = ''
-      }
     } catch (err) {
       setValidationError(err?.message || 'Unable to save request.')
     } finally {
@@ -138,11 +145,12 @@ export function DashboardPage({ user, onSubmitRequest }) {
             name="client_request_input"
             autoComplete="off"
             rows={5}
+            disabled={isSubmitting}
             value={requestText}
             onChange={handleTextChange}
             onKeyDown={handleKeyDown}
             placeholder="Paste your client's project request here..."
-            className="min-h-[148px] max-h-[320px] w-full resize-none bg-transparent text-sm leading-relaxed text-ink placeholder:text-ink-subtle focus:outline-none sm:text-base"
+            className="min-h-[148px] max-h-[320px] w-full resize-none bg-transparent text-sm leading-relaxed text-ink placeholder:text-ink-subtle focus:outline-none disabled:cursor-not-allowed disabled:opacity-70 sm:text-base"
           />
 
           {attachedFiles.length > 0 && (
@@ -162,9 +170,11 @@ export function DashboardPage({ user, onSubmitRequest }) {
                   <button
                     type="button"
                     onClick={() =>
-                      setAttachedFiles((prev) =>
-                        prev.filter((item) => item.id !== file.id)
-                      )
+                      setAttachedFiles((prev) => {
+                        const nextFiles = prev.filter((item) => item.id !== file.id)
+                        onDraftChange?.({ attachments: nextFiles })
+                        return nextFiles
+                      })
                     }
                     aria-label={`Remove ${file.name}`}
                     className="ml-0.5 rounded p-0.5 text-ink-subtle transition-colors hover:bg-champagne-hover hover:text-ink"
@@ -197,10 +207,11 @@ export function DashboardPage({ user, onSubmitRequest }) {
               />
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Attach file"
                 title="Attach file"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-line bg-cream-elevated text-ink-muted transition-colors hover:border-line-strong hover:bg-champagne hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-line bg-cream-elevated text-ink-muted transition-colors hover:border-line-strong hover:bg-champagne hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy disabled:cursor-not-allowed disabled:opacity-55"
               >
                 <PaperclipIcon className="h-[18px] w-[18px]" />
               </button>
@@ -208,23 +219,52 @@ export function DashboardPage({ user, onSubmitRequest }) {
               <span className="hidden text-xs text-ink-subtle sm:inline">
                 Enter to submit · Shift + Enter for new line
               </span>
+              {(requestText.trim().length > 0 || attachedFiles.length > 0) && !isSubmitting && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequestText('')
+                    setAttachedFiles([])
+                    setValidationError('')
+                    onDraftChange?.({ text: '', attachments: [] })
+                    if (textareaRef.current) {
+                      textareaRef.current.style.height = ''
+                    }
+                  }}
+                  className="text-xs font-medium text-ink-muted underline decoration-line-strong underline-offset-2 transition-colors hover:text-ink"
+                >
+                  Clear
+                </button>
+              )}
             </div>
 
             <button
               type="submit"
               disabled={isSubmitting}
-              className="inline-flex items-center justify-center rounded-full bg-burgundy px-6 py-2.5 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy disabled:cursor-not-allowed disabled:opacity-55"
+              className="inline-flex items-center justify-center gap-2 rounded-full bg-burgundy px-6 py-2.5 text-sm font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-burgundy disabled:cursor-not-allowed disabled:opacity-65"
             >
-              {isSubmitting ? 'Analysing...' : 'Analyse'}
+              {isSubmitting && (
+                <span
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-burgundy-contrast/35 border-t-burgundy-contrast"
+                />
+              )}
+              <span>{isSubmitting ? 'Analysing...' : 'Analyse'}</span>
             </button>
           </div>
           {isSubmitting && (
-            <p
+            <div
               role="status"
-              className="mt-3 rounded-lg border border-line bg-cream-elevated px-3 py-2 text-xs text-ink-muted"
+              className="mt-3 flex items-center gap-2.5 rounded-lg border border-burgundy-border/70 bg-cream-elevated px-3.5 py-2.5 text-xs font-medium text-ink"
             >
-              Analysing client request... Requirement summary and classifications will appear on New Request automatically.
-            </p>
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-burgundy"
+              />
+              <span>
+                Analysing client request and building your complete breakdown — please wait...
+              </span>
+            </div>
           )}
         </form>
       </div>

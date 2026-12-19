@@ -650,3 +650,40 @@ export function RefreshIcon({ className = 'h-4 w-4' }) {
     </svg>
   )
 }
+
+export function TrashIcon({ className = 'h-4 w-4' }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M4.25 5.5H15.75"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+      <path
+        d="M7.5 5.5V4C7.5 3.45 7.95 3 8.5 3H11.5C12.05 3 12.5 3.45 12.5 4V5.5"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M5.75 5.5L6.4 15.6C6.45 16.25 6.98 16.75 7.64 16.75H12.36C13.02 16.75 13.55 16.25 13.6 15.6L14.25 5.5"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8.5 8.5V13.75M11.5 8.5V13.75"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  )
+}

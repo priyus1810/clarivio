@@ -13,6 +13,125 @@ const JOB_POLL_INTERVAL_MS = 1200
 const JOB_MAX_WAIT_MS = 45 * 60 * 1000
 
 const SESSION_TOKEN_STORAGE_KEY = 'clarivio_session_token'
+const ACCOUNT_CREDENTIALS_STORAGE_KEY = 'clarivio_account_tokens'
+const ACTIVE_AI_PREFS_STORAGE_KEY = 'clarivio_active_ai_prefs'
+
+export function getActiveAiPreferencesCache() {
+  if (typeof window === 'undefined') return null
+  const storage = window.sessionStorage
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(ACTIVE_AI_PREFS_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function setActiveAiPreferencesCache(aiPrefs) {
+  if (typeof window === 'undefined') return
+  const storage = window.sessionStorage
+  if (!storage) return
+  try {
+    if (aiPrefs && typeof aiPrefs === 'object') {
+      storage.setItem(ACTIVE_AI_PREFS_STORAGE_KEY, JSON.stringify(aiPrefs))
+    } else {
+      storage.removeItem(ACTIVE_AI_PREFS_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage quota or restricted environment errors
+  }
+}
+
+function getLocalAccountStorage() {
+  if (typeof window === 'undefined') return null
+  return window.localStorage || null
+}
+
+function readStoredCredentialMap() {
+  const storage = getLocalAccountStorage()
+  if (!storage) return {}
+  try {
+    const raw = storage.getItem(ACCOUNT_CREDENTIALS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeStoredCredentialMap(map) {
+  const storage = getLocalAccountStorage()
+  if (!storage) return
+  try {
+    storage.setItem(ACCOUNT_CREDENTIALS_STORAGE_KEY, JSON.stringify(map || {}))
+  } catch {
+    // Ignore storage quota or restricted environment errors
+  }
+}
+
+export function getStoredAccountCredentialToken(email) {
+  const cleanEmail = String(email || '').trim().toLowerCase()
+  if (!cleanEmail) return ''
+  const map = readStoredCredentialMap()
+  const entry = map[cleanEmail]
+  if (typeof entry === 'string') return entry
+  return typeof entry?.token === 'string' ? entry.token : ''
+}
+
+export function saveStoredAccountCredentialToken(email, token, userId = '') {
+  const cleanEmail = String(email || '').trim().toLowerCase()
+  const cleanToken = String(token || '').trim()
+  if (!cleanEmail || !cleanToken) return
+  const map = readStoredCredentialMap()
+  if (userId) {
+    for (const [key, val] of Object.entries(map)) {
+      if (key !== cleanEmail && val && typeof val === 'object' && val.userId === userId) {
+        delete map[key]
+      }
+    }
+  }
+  map[cleanEmail] = { token: cleanToken, userId: String(userId || '') }
+  writeStoredCredentialMap(map)
+}
+
+export function removeStoredAccountCredentialTokens({ email = '', userId = '' } = {}) {
+  const cleanEmail = String(email || '').trim().toLowerCase()
+  const cleanUserId = String(userId || '').trim()
+  if (!cleanEmail && !cleanUserId) return
+  const map = readStoredCredentialMap()
+  let changed = false
+  for (const [key, val] of Object.entries(map)) {
+    const matchEmail = cleanEmail && key === cleanEmail
+    const matchUserId =
+      cleanUserId && val && typeof val === 'object' && val.userId === cleanUserId
+    if (matchEmail || matchUserId) {
+      delete map[key]
+      changed = true
+    }
+  }
+  if (changed) {
+    writeStoredCredentialMap(map)
+  }
+}
+
+function captureAccountCredentialToken(payload, fallbackEmail = '', fallbackUserId = '') {
+  if (!payload || typeof payload !== 'object') return payload
+  if (payload.credentialToken) {
+    saveStoredAccountCredentialToken(
+      payload.email || fallbackEmail,
+      payload.credentialToken,
+      payload.userId || fallbackUserId
+    )
+    const clean = { ...payload }
+    delete clean.credentialToken
+    return clean
+  }
+  return payload
+}
 
 function getTokenStorage() {
   if (typeof window === 'undefined') return null
@@ -166,7 +285,7 @@ async function runBackgroundJob(
   const initialJob = await requestJson(submitPath, {
     method: 'POST',
     body,
-    timeoutMs: SHORT_API_TIMEOUT_MS,
+    timeoutMs: SECTION_REFRESH_TIMEOUT_MS,
   })
 
   const applyFinalMap = (raw) => (mapFinal ? mapFinal(raw) : raw)
@@ -178,11 +297,21 @@ async function runBackgroundJob(
     onProgress?.(mapped, { ...buildJobMeta(initialJob), pendingPages: [] })
     return mapped
   }
+  if (initialJob?.status === 'failed') {
+    const err = new Error(initialJob.error || 'AI background job failed.')
+    err.status = initialJob.error_status || 500
+    throw err
+  }
 
   const initialMeta = buildJobMeta(initialJob)
-  const initialMapped = initialJob?.partial_result
-    ? applyPartialMap(initialJob.partial_result)
-    : null
+  const deferPrematurePartial =
+    Boolean(resolveOnStage) &&
+    resolveOnStage !== 'new_request' &&
+    !initialMeta.readyStages.includes(resolveOnStage)
+  const initialMapped =
+    !deferPrematurePartial && initialJob?.partial_result
+      ? applyPartialMap(initialJob.partial_result)
+      : null
   onProgress?.(initialMapped, initialMeta)
 
   const startedAt = Date.now()
@@ -214,6 +343,130 @@ async function runBackgroundJob(
 
     ;(async () => {
       try {
+        if (
+          initialJob?.execution_mode === 'client_driven' &&
+          initialJob?.followup_endpoint
+        ) {
+          const finalResult = await requestJson(initialJob.followup_endpoint, {
+            method: 'POST',
+            body: initialJob.followup_payload || body,
+            timeoutMs: SECTION_REFRESH_TIMEOUT_MS,
+            signal,
+          })
+          const concepts = Array.isArray(finalResult?.design?.concepts)
+            ? finalResult.design.concepts
+            : []
+          const pendingConceptIds = initialJob?.stream_images
+            ? concepts
+                .filter(
+                  (c) =>
+                    c?.concept_id &&
+                    (c.is_curated_template || c.image_status === 'pending')
+                )
+                .map((c) => c.concept_id)
+            : []
+
+          const textMapped = applyFinalMap(finalResult)
+          onProgress?.(textMapped, {
+            ...initialMeta,
+            status: pendingConceptIds.length > 0 ? 'running' : 'completed',
+            stage:
+              pendingConceptIds.length > 0
+                ? 'Analysis ready across all pages. Generating visual previews...'
+                : 'Completed',
+            stageKey: pendingConceptIds.length > 0 ? 'project_brief' : 'completed',
+            readyStages: [
+              'new_request',
+              'clarity_hub',
+              'questions_checklist',
+              'visual_resources',
+              'project_brief',
+            ],
+            pendingPages: pendingConceptIds.length > 0 ? ['design_images'] : [],
+            imageProgress:
+              pendingConceptIds.length > 0
+                ? { completed: 0, total: pendingConceptIds.length }
+                : null,
+          })
+          safeResolve(textMapped)
+
+          if (pendingConceptIds.length > 0) {
+            const targetProjectId = finalResult?.project_id || initialJob?.project_id
+            let currentResult = finalResult
+            let completedCount = 0
+            const totalCount = pendingConceptIds.length
+            const queue = [...pendingConceptIds]
+            const workerCount = Math.min(2, queue.length)
+
+            const runImageWorker = async () => {
+              while (queue.length > 0 && !signal?.aborted) {
+                const conceptId = queue.shift()
+                if (!conceptId || !targetProjectId) break
+                try {
+                  const retryRes = await requestJson(
+                    `/api/projects/${encodeURIComponent(targetProjectId)}/designs/${encodeURIComponent(conceptId)}/retry-image`,
+                    {
+                      method: 'POST',
+                      timeoutMs: 90 * 1000,
+                      body: currentResult?.design
+                        ? { design_suite: currentResult.design }
+                        : {},
+                      signal,
+                    }
+                  )
+                  if (retryRes?.concept && Array.isArray(currentResult?.design?.concepts)) {
+                    const updatedConcepts = currentResult.design.concepts.map((c) =>
+                      c.concept_id === conceptId ? retryRes.concept : c
+                    )
+                    currentResult = {
+                      ...currentResult,
+                      design: {
+                        ...currentResult.design,
+                        concepts: updatedConcepts,
+                      },
+                    }
+                  } else if (retryRes?.design_suite && !Array.isArray(currentResult?.design?.concepts)) {
+                    currentResult = {
+                      ...currentResult,
+                      design: retryRes.design_suite,
+                    }
+                  }
+                } catch {
+                  // Individual preview failure never blocks completed analysis
+                } finally {
+                  completedCount += 1
+                  const stillPending = completedCount < totalCount
+                  onProgress?.(applyFinalMap(currentResult), {
+                    ...initialMeta,
+                    status: stillPending ? 'running' : 'completed',
+                    stage: stillPending
+                      ? `Generated visual preview ${completedCount} of ${totalCount}...`
+                      : 'Completed',
+                    stageKey: stillPending ? 'design_images' : 'completed',
+                    readyStages: [
+                      'new_request',
+                      'clarity_hub',
+                      'questions_checklist',
+                      'visual_resources',
+                      'project_brief',
+                    ],
+                    pendingPages: stillPending ? ['design_images'] : [],
+                    imageProgress: {
+                      completed: completedCount,
+                      total: totalCount,
+                    },
+                  })
+                }
+              }
+            }
+
+            await Promise.all(
+              Array.from({ length: workerCount }, () => runImageWorker())
+            )
+          }
+          return
+        }
+
         while (Date.now() - startedAt < JOB_MAX_WAIT_MS) {
           if (signal?.aborted) {
             const abortErr = new Error('Background AI job cancelled.')
@@ -264,9 +517,14 @@ async function runBackgroundJob(
 
           if (snapshotKey !== lastSnapshotKey) {
             lastSnapshotKey = snapshotKey
-            const mappedPartial = status.partial_result
-              ? applyPartialMap(status.partial_result)
-              : null
+            const readyForTargetStage =
+              !resolveOnStage ||
+              resolveOnStage === 'new_request' ||
+              jobMeta.readyStages.includes(resolveOnStage)
+            const mappedPartial =
+              readyForTargetStage && status.partial_result
+                ? applyPartialMap(status.partial_result)
+                : null
             onProgress?.(mappedPartial, jobMeta)
 
             if (
@@ -316,6 +574,14 @@ function isRawOrGenericTitle(title = '') {
     lower === 'project brief' ||
     lower === 'project overview' ||
     lower === 'new project' ||
+    lower === 'client website' ||
+    lower === 'client website project' ||
+    lower === 'website project' ||
+    lower === 'custom digital product' ||
+    lower === 'budget expectation' ||
+    lower === 'budget expectation project' ||
+    lower === 'timeline requirement' ||
+    lower === 'timeline requirement project' ||
     lower === 'hi'
   ) {
     return true
@@ -374,12 +640,15 @@ export function mapDesignConceptsToVisualCards(concepts = []) {
       relevanceRank: concept.relevance_rank ?? idx + 1,
       relevanceScore: concept.relevance_score ?? null,
       previewSpec: concept.preview_spec || null,
-      imageUrl: concept.image_url ? resolveApiUrl(concept.image_url) : '',
-      thumbnailUrl: concept.thumbnail_url
-        ? resolveApiUrl(concept.thumbnail_url)
-        : concept.image_url
-          ? resolveApiUrl(concept.image_url)
-          : '',
+      imageUrl: concept.image_data_url || (concept.image_url ? resolveApiUrl(concept.image_url) : ''),
+      thumbnailUrl: concept.image_data_url
+        ? concept.image_data_url
+        : concept.thumbnail_url
+          ? resolveApiUrl(concept.thumbnail_url)
+          : concept.image_url
+            ? resolveApiUrl(concept.image_url)
+            : '',
+      imageDataUrl: concept.image_data_url || '',
       imageStatus: concept.image_status || 'pending',
       imageError: concept.image_error || '',
       imageSource: concept.image_source || 'none',
@@ -408,7 +677,8 @@ export function buildVisualResourcesFromDesignSuite(design = {}) {
       id: 'vis_type',
       title: `Website Type: ${intelligence.website_type}`,
       notes: [
-        intelligence.primary_purpose,
+        intelligence.primary_purpose ||
+          `Tailored layout hierarchy and visual direction for ${intelligence.website_type}.`,
         intelligence.target_audience
           ? `Audience: ${intelligence.target_audience}`
           : '',
@@ -782,17 +1052,24 @@ export function mapBackendAnalysisToFrontendProject(
   const aiCount = deliverables.length - confirmedCount
 
   const customBriefTitle = backendData.custom_brief?.projectOverview?.projectTitle?.trim()
-  const confirmedTitleFallback =
-    analysis.confirmedInformation[0]?.title
-      ? `${analysis.confirmedInformation[0].title} Project`
-      : ''
+  const functionalConfirmed = analysis.confirmedInformation.find(
+    (item) =>
+      !['budget', 'timeline', 'constraints', 'responsibilities'].includes(
+        String(item.category || '').toLowerCase()
+      ) && !isRawOrGenericTitle(item.title)
+  )
+  const confirmedTitleFallback = functionalConfirmed?.title
+    ? `${functionalConfirmed.title} Project`
+    : ''
+  const briefAiTitle = String(briefReport.project_title || '').trim()
   const derivedTitle =
     (customBriefTitle && !isRawOrGenericTitle(customBriefTitle) ? customBriefTitle : '') ||
-    (backendData.project_title && !isRawOrGenericTitle(backendData.project_title)
-      ? backendData.project_title
-      : '') ||
+    (briefAiTitle && !isRawOrGenericTitle(briefAiTitle) ? briefAiTitle : '') ||
     (intelligence.website_type && !isRawOrGenericTitle(intelligence.website_type)
       ? intelligence.website_type
+      : '') ||
+    (backendData.project_title && !isRawOrGenericTitle(backendData.project_title)
+      ? backendData.project_title
       : '') ||
     (existingProject.projectTitle && !isRawOrGenericTitle(existingProject.projectTitle)
       ? existingProject.projectTitle
@@ -948,14 +1225,19 @@ export function mapBackendAnalysisToFrontendProject(
 export const clarivioBackendAdapters = {
   auth: {
     async login({ email, password }) {
+      const storedCredentialToken = getStoredAccountCredentialToken(email)
       const data = await requestJson('/api/auth/login', {
         method: 'POST',
-        body: { email, password },
+        body: {
+          email,
+          password,
+          ...(storedCredentialToken ? { credentialToken: storedCredentialToken } : {}),
+        },
       })
       if (data?.sessionToken) {
         setSessionToken(data.sessionToken)
       }
-      return data
+      return captureAccountCredentialToken(data, email)
     },
 
     async signUp({ fullName, username, email, password }) {
@@ -966,7 +1248,7 @@ export const clarivioBackendAdapters = {
       if (data?.sessionToken) {
         setSessionToken(data.sessionToken)
       }
-      return data
+      return captureAccountCredentialToken(data, email)
     },
 
     async startGuest(userId = 'guest') {
@@ -987,13 +1269,14 @@ export const clarivioBackendAdapters = {
         })
       } finally {
         setSessionToken('')
+        setActiveAiPreferencesCache(null)
       }
     },
   },
 
   users: {
     async updateProfile(userId, nextUser) {
-      return requestJson(`/api/users/${encodeURIComponent(userId)}`, {
+      const data = await requestJson(`/api/users/${encodeURIComponent(userId)}`, {
         method: 'PUT',
         body: {
           fullName: nextUser.fullName,
@@ -1005,6 +1288,7 @@ export const clarivioBackendAdapters = {
           themePreference: nextUser.themePreference,
         },
       })
+      return captureAccountCredentialToken(data, nextUser.email, userId)
     },
   },
 
@@ -1032,6 +1316,7 @@ export const clarivioBackendAdapters = {
       const mapProject = (data) =>
         data ? mapBackendAnalysisToFrontendProject(data, project) : null
 
+      const cachedAiPrefs = getActiveAiPreferencesCache()
       return runBackgroundJob(
         '/api/jobs/analyze',
         {
@@ -1049,6 +1334,7 @@ export const clarivioBackendAdapters = {
           ),
           new_message: enrichedMessage,
           generate_images: true,
+          ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
         },
         {
           resolveOnStage,
@@ -1069,13 +1355,32 @@ export const clarivioBackendAdapters = {
       const mapProject = (data) =>
         data ? mapBackendAnalysisToFrontendProject(data, project) : null
 
+      const priorHistory =
+        Array.isArray(project?.aiMeta?.messageHistory) &&
+        project.aiMeta.messageHistory.length > 0
+          ? project.aiMeta.messageHistory
+          : project?.originalClientMessage
+            ? [
+                {
+                  message_id: 'msg_1',
+                  sender: 'client',
+                  text: project.originalClientMessage,
+                  timestamp: project.createdAt || new Date().toISOString(),
+                },
+              ]
+            : []
+
+      const cachedAiPrefs = getActiveAiPreferencesCache()
       return runBackgroundJob(
         '/api/jobs/analyze',
         {
           project_id: project.projectId,
           user_id: project.userId,
+          project_title: project.projectTitle,
+          message_history: priorHistory,
           new_message: followUpMessage,
           generate_images: true,
+          ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
         },
         {
           resolveOnStage,
@@ -1105,6 +1410,7 @@ export const clarivioBackendAdapters = {
         }
       }
 
+      const cachedAiPrefs = getActiveAiPreferencesCache()
       return runBackgroundJob(
         '/api/jobs/clarifications',
         {
@@ -1113,6 +1419,7 @@ export const clarivioBackendAdapters = {
           answers,
           reanalyze,
           generate_images: false,
+          ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
         },
         {
           resolveOnStage,
@@ -1144,12 +1451,14 @@ export const clarivioBackendAdapters = {
         }
       }
 
+      const cachedAiPrefs = getActiveAiPreferencesCache()
       return runBackgroundJob(
         '/api/jobs/design-concepts/more',
         {
           project_id: projectId,
           count,
           generate_images: true,
+          ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
         },
         {
           resolveOnStage,
@@ -1273,6 +1582,22 @@ export const clarivioBackendAdapters = {
       const mapProject = (data) =>
         data ? mapBackendAnalysisToFrontendProject(data, project) : null
 
+      const cachedAiPrefs = getActiveAiPreferencesCache()
+      const priorHistory =
+        Array.isArray(project?.aiMeta?.messageHistory) &&
+        project.aiMeta.messageHistory.length > 0
+          ? project.aiMeta.messageHistory
+          : project?.originalClientMessage
+            ? [
+                {
+                  message_id: 'msg_1',
+                  sender: 'client',
+                  text: project.originalClientMessage,
+                  timestamp: project.createdAt || new Date().toISOString(),
+                },
+              ]
+            : []
+
       return runBackgroundJob(
         '/api/jobs/reanalyze',
         {
@@ -1280,6 +1605,8 @@ export const clarivioBackendAdapters = {
           user_id: project.userId,
           generate_images: generateImages,
           preserve_user_edits: preserveUserEdits,
+          ...(priorHistory.length > 0 ? { message_history: priorHistory } : {}),
+          ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
         },
         {
           resolveOnStage,
@@ -1297,6 +1624,21 @@ export const clarivioBackendAdapters = {
       section,
       { preserveUserEdits = true, generateImages = true } = {}
     ) {
+      const cachedAiPrefs = getActiveAiPreferencesCache()
+      const priorHistory =
+        Array.isArray(project?.aiMeta?.messageHistory) &&
+        project.aiMeta.messageHistory.length > 0
+          ? project.aiMeta.messageHistory
+          : project?.originalClientMessage
+            ? [
+                {
+                  message_id: 'msg_1',
+                  sender: 'client',
+                  text: project.originalClientMessage,
+                  timestamp: project.createdAt || new Date().toISOString(),
+                },
+              ]
+            : []
       const raw = await requestJson(
         `/api/projects/${encodeURIComponent(project.projectId)}/refresh-section`,
         {
@@ -1306,6 +1648,8 @@ export const clarivioBackendAdapters = {
             section,
             preserve_user_edits: preserveUserEdits,
             generate_images: generateImages,
+            ...(priorHistory.length > 0 ? { message_history: priorHistory } : {}),
+            ...(cachedAiPrefs ? { ai_preferences: cachedAiPrefs } : {}),
           },
         }
       )
@@ -1346,31 +1690,52 @@ export const clarivioBackendAdapters = {
         },
       })
     },
+
+    async remove(userId, projectId) {
+      return requestJson(
+        `/api/users/${encodeURIComponent(userId)}/projects/${encodeURIComponent(projectId)}`,
+        {
+          method: 'DELETE',
+          timeoutMs: SHORT_API_TIMEOUT_MS,
+        }
+      )
+    },
   },
 }
 
 export const clarivioSettingsApi = {
   async getPreferences(userId) {
     if (!userId) return null
-    return requestJson(`/api/users/${encodeURIComponent(userId)}/preferences`, {
+    const prefs = await requestJson(`/api/users/${encodeURIComponent(userId)}/preferences`, {
       timeoutMs: SHORT_API_TIMEOUT_MS,
     })
+    if (prefs?.ai) {
+      setActiveAiPreferencesCache(prefs.ai)
+    }
+    return prefs
   },
 
   async savePreferences(userId, payload) {
-    return requestJson(`/api/users/${encodeURIComponent(userId)}/preferences`, {
+    const saved = await requestJson(`/api/users/${encodeURIComponent(userId)}/preferences`, {
       method: 'PUT',
       timeoutMs: SHORT_API_TIMEOUT_MS,
       body: payload,
     })
+    if (saved?.ai) {
+      setActiveAiPreferencesCache(saved.ai)
+    } else if (payload?.ai) {
+      setActiveAiPreferencesCache(payload.ai)
+    }
+    return saved
   },
 
   async changePassword(userId, { currentPassword, newPassword }) {
-    return requestJson(`/api/users/${encodeURIComponent(userId)}/password`, {
+    const data = await requestJson(`/api/users/${encodeURIComponent(userId)}/password`, {
       method: 'POST',
       timeoutMs: SHORT_API_TIMEOUT_MS,
       body: { currentPassword, newPassword },
     })
+    return captureAccountCredentialToken(data, '', userId)
   },
 
   async exportAccountData(userId) {
@@ -1380,11 +1745,13 @@ export const clarivioSettingsApi = {
   },
 
   async deleteAccount(userId, password) {
-    return requestJson(`/api/users/${encodeURIComponent(userId)}`, {
+    const data = await requestJson(`/api/users/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       timeoutMs: SHORT_API_TIMEOUT_MS,
       body: { password },
     })
+    removeStoredAccountCredentialTokens({ userId })
+    return data
   },
 
   async getStorageSummary(userId) {

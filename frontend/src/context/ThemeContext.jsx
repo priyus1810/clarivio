@@ -86,9 +86,8 @@ const ACCENT_CSS_PROPS = [
   '--hero-grad-end',
 ]
 
-function getSystemColorScheme() {
-  if (typeof window === 'undefined' || !window.matchMedia) return 'light'
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+function normalizeThemeMode(mode) {
+  return mode === 'light' || mode === 'dark' ? mode : DEFAULT_APPEARANCE.themeMode
 }
 
 function getInitialAppearance() {
@@ -100,13 +99,11 @@ function getInitialAppearance() {
       return {
         ...DEFAULT_APPEARANCE,
         ...parsed,
-        themeMode: ['light', 'dark', 'system'].includes(parsed?.themeMode)
-          ? parsed.themeMode
-          : DEFAULT_APPEARANCE.themeMode,
+        themeMode: normalizeThemeMode(parsed?.themeMode),
       }
     }
     const legacy = window.localStorage.getItem(THEME_STORAGE_KEY)
-    if (legacy === 'light' || legacy === 'dark' || legacy === 'system') {
+    if (legacy === 'light' || legacy === 'dark') {
       return { ...DEFAULT_APPEARANCE, themeMode: legacy }
     }
   } catch {
@@ -117,18 +114,8 @@ function getInitialAppearance() {
 
 export function ThemeProvider({ children }) {
   const [appearance, setAppearanceState] = useState(getInitialAppearance)
-  const [systemScheme, setSystemScheme] = useState(getSystemColorScheme)
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined
-    const media = window.matchMedia('(prefers-color-scheme: dark)')
-    const onChange = (e) => setSystemScheme(e.matches ? 'dark' : 'light')
-    media.addEventListener?.('change', onChange)
-    return () => media.removeEventListener?.('change', onChange)
-  }, [])
-
-  const theme =
-    appearance.themeMode === 'system' ? systemScheme : appearance.themeMode
+  const theme = normalizeThemeMode(appearance.themeMode)
 
   useEffect(() => {
     const root = document.documentElement
@@ -196,10 +183,16 @@ export function ThemeProvider({ children }) {
   }, [appearance, theme])
 
   const setAppearance = useCallback((patch) => {
-    setAppearanceState((prev) => ({
-      ...prev,
-      ...(typeof patch === 'function' ? patch(prev) : patch),
-    }))
+    setAppearanceState((prev) => {
+      const next = {
+        ...prev,
+        ...(typeof patch === 'function' ? patch(prev) : patch),
+      }
+      return {
+        ...next,
+        themeMode: normalizeThemeMode(next.themeMode),
+      }
+    })
   }, [])
 
   const resetAppearance = useCallback(() => {
@@ -207,27 +200,22 @@ export function ThemeProvider({ children }) {
   }, [])
 
   const setTheme = useCallback((nextMode) => {
-    if (!['light', 'dark', 'system'].includes(nextMode)) return
+    if (nextMode !== 'light' && nextMode !== 'dark') return
     setAppearanceState((prev) => ({ ...prev, themeMode: nextMode }))
   }, [])
 
   const toggleTheme = useCallback(() => {
-    setAppearanceState((prev) => {
-      const currentEffective =
-        prev.themeMode === 'system' ? systemScheme : prev.themeMode
-      return {
-        ...prev,
-        themeMode: currentEffective === 'light' ? 'dark' : 'light',
-      }
-    })
-  }, [systemScheme])
+    setAppearanceState((prev) => ({
+      ...prev,
+      themeMode: normalizeThemeMode(prev.themeMode) === 'light' ? 'dark' : 'light',
+    }))
+  }, [])
 
   return (
     <ThemeContext.Provider
       value={{
         theme,
-        themeMode: appearance.themeMode,
-        systemScheme,
+        themeMode: theme,
         appearance,
         setTheme,
         setAppearance,

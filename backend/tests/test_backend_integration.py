@@ -1457,32 +1457,33 @@ def test_settings_preferences_security_storage_and_integrations_persistence(tmp_
     assert len(after_chat["attachments"]) == 0
     assert len(after_chat["chatThreads"]) == 0
 
-    # 4. Integrations: OAuth apps honestly report unavailable/coming soon; API tokens never leak plaintext
+    # 4. Integrations: OAuth apps honestly report unavailable/coming soon (Slack removed); API tokens never leak plaintext
     int_before = r_client.get(f"/api/users/{uid}/integrations").json()
     oauth_map = {a["id"]: a for a in int_before["oauthApps"]}
-    for app_id in ("google_drive", "gmail", "github", "slack"):
+    assert "slack" not in oauth_map
+    for app_id in ("google_drive", "gmail", "github"):
         assert oauth_map[app_id]["connected"] is False
         assert oauth_map[app_id]["available"] is False
 
-    secret_val = "hf_super_secret_token_9876"
+    secret_val = "nvapi-super-secret-token-9876"
     conn = r_client.post(
-        f"/api/users/{uid}/integrations/huggingface/connect",
+        f"/api/users/{uid}/integrations/nvidia/connect",
         json={"credential": secret_val},
     )
     assert conn.status_code == 200
     conn_json_text = json.dumps(conn.json())
     assert secret_val not in conn_json_text
-    hf_provider = next(p for p in conn.json()["integrations"]["apiProviders"] if p["id"] == "huggingface")
-    assert hf_provider["connected"] is True
-    assert hf_provider["maskedCredential"] == "hf_••••9876"
+    nv_provider = next(p for p in conn.json()["integrations"]["apiProviders"] if p["id"] == "nvidia")
+    assert nv_provider["connected"] is True
+    assert nv_provider["maskedCredential"] == "nva••••9876"
 
     # Reject fake manual token on OAuth app
     assert r_client.post(f"/api/users/{uid}/integrations/github/connect", json={"credential": "abc"}).status_code == 400
 
-    disconn = r_client.post(f"/api/users/{uid}/integrations/huggingface/disconnect")
+    disconn = r_client.post(f"/api/users/{uid}/integrations/nvidia/disconnect")
     assert disconn.status_code == 200
-    hf_after = next(p for p in disconn.json()["integrations"]["apiProviders"] if p["id"] == "huggingface")
-    assert hf_after["connected"] is False
+    nv_after = next(p for p in disconn.json()["integrations"]["apiProviders"] if p["id"] == "nvidia")
+    assert nv_after["connected"] is False
 
     # 5. Export account JSON & delete registered account with password confirmation
     exported = r_client.get(f"/api/users/{uid}/export")
@@ -1506,8 +1507,7 @@ def test_reanalyze_section_refresh_and_secret_hydration(tmp_path):
         password="password123",
     )
     uid = user["userId"]
-    store.save_integration_secret(uid, "huggingface", "hf_runtime_secret_abc")
-    store.save_integration_secret(uid, "pollinations", "pk_runtime_secret_xyz")
+    store.save_integration_secret(uid, "nvidia", "nvapi-runtime-secret-abc")
 
     orchestrator = _build_stub_orchestrator(tmp_path)
     chat_prompts: list[str] = []
@@ -1525,8 +1525,7 @@ def test_reanalyze_section_refresh_and_secret_hydration(tmp_path):
     )
     with TestClient(app) as client:
         # Startup lifespan must hydrate persisted user integration secrets into image_generator config
-        assert orchestrator.image_generator.config.hf_token == "hf_runtime_secret_abc"
-        assert orchestrator.image_generator.config.pollinations_api_key == "pk_runtime_secret_xyz"
+        assert orchestrator.image_generator.config.nvidia_api_key == "nvapi-runtime-secret-abc"
 
         init_res = client.post(
             "/api/analyze",
@@ -1881,8 +1880,8 @@ def test_encrypted_sqlite_secrets_and_multiuser_isolation(tmp_path):
         email="u2@clarivio.dev",
         password="password123",
     )
-    store.save_integration_secret(u1["userId"], "huggingface", "hf_secret_alpha_999")
-    store.save_integration_secret(u2["userId"], "huggingface", "hf_secret_beta_777")
+    store.save_integration_secret(u1["userId"], "nvidia", "nvapi-secret-alpha-999")
+    store.save_integration_secret(u2["userId"], "nvidia", "nvapi-secret-beta-777")
 
     # Raw database row must NOT contain plaintext tokens
     raw_row = store._conn.execute(
@@ -1891,20 +1890,20 @@ def test_encrypted_sqlite_secrets_and_multiuser_isolation(tmp_path):
     ).fetchone()
     assert raw_row is not None
     raw_json = raw_row["secrets_json"]
-    assert "hf_secret_alpha_999" not in raw_json
+    assert "nvapi-secret-alpha-999" not in raw_json
     assert "enc:v1:" in raw_json
 
-    assert store.get_integration_secrets_raw(u1["userId"])["huggingface"] == "hf_secret_alpha_999"
-    assert store.get_integration_secrets_raw(u2["userId"])["huggingface"] == "hf_secret_beta_777"
+    assert store.get_integration_secrets_raw(u1["userId"])["nvidia"] == "nvapi-secret-alpha-999"
+    assert store.get_integration_secrets_raw(u2["userId"])["nvidia"] == "nvapi-secret-beta-777"
 
     # Legacy plaintext migration compatibility
     store._conn.execute(
         "UPDATE user_preferences SET secrets_json = ? WHERE user_id = ?",
-        (json.dumps({"pollinations": "pk_legacy_plain"}), u2["userId"]),
+        (json.dumps({"nvidia": "nvapi-legacy-plain"}), u2["userId"]),
     )
     store._conn.commit()
-    assert store.get_integration_secrets_raw(u2["userId"])["pollinations"] == "pk_legacy_plain"
-    store.save_integration_secret(u2["userId"], "huggingface", "hf_secret_beta_777")
+    assert store.get_integration_secrets_raw(u2["userId"])["nvidia"] == "nvapi-legacy-plain"
+    store.save_integration_secret(u2["userId"], "nvidia", "nvapi-secret-beta-777")
 
     # Multi-user orchestrator must isolate global image config & per-user provider_overrides
     orchestrator = _build_stub_orchestrator(tmp_path)
@@ -1913,18 +1912,18 @@ def test_encrypted_sqlite_secrets_and_multiuser_isolation(tmp_path):
         store=store,
     )
     with TestClient(app) as client:
-        # >1 user owns secrets -> startup does NOT copy one user's HF secret onto shared config
-        assert orchestrator.image_generator.config.hf_token == ""
-        cfg_u1 = orchestrator.image_generator._effective_config({"huggingface": "hf_secret_alpha_999"})
-        cfg_u2 = orchestrator.image_generator._effective_config({"huggingface": "hf_secret_beta_777"})
-        assert cfg_u1.hf_token == "hf_secret_alpha_999"
-        assert cfg_u2.hf_token == "hf_secret_beta_777"
+        # >1 user owns secrets -> startup does NOT copy one user's secret onto shared config
+        assert orchestrator.image_generator.config.nvidia_api_key == ""
+        cfg_u1 = orchestrator.image_generator._effective_config({"nvidia": "nvapi-secret-alpha-999"})
+        cfg_u2 = orchestrator.image_generator._effective_config({"nvidia": "nvapi-secret-beta-777"})
+        assert cfg_u1.nvidia_api_key == "nvapi-secret-alpha-999"
+        assert cfg_u2.nvidia_api_key == "nvapi-secret-beta-777"
         res_u1 = client.get(f"/api/users/{u1['userId']}/integrations").json()
         res_u2 = client.get(f"/api/users/{u2['userId']}/integrations").json()
-        hf1 = next(p for p in res_u1["apiProviders"] if p["id"] == "huggingface")
-        hf2 = next(p for p in res_u2["apiProviders"] if p["id"] == "huggingface")
-        assert hf1["maskedCredential"].endswith("999")
-        assert hf2["maskedCredential"].endswith("777")
+        nv1 = next(p for p in res_u1["apiProviders"] if p["id"] == "nvidia")
+        nv2 = next(p for p in res_u2["apiProviders"] if p["id"] == "nvidia")
+        assert nv1["maskedCredential"].endswith("999")
+        assert nv2["maskedCredential"].endswith("777")
 
 
 def test_persistent_background_jobs_survive_restart(tmp_path):
@@ -2020,6 +2019,507 @@ def test_design_agent_prevents_architecture_title_drift(tmp_path):
     assert built[0].layout_architecture == "split_editorial"
     assert built[0].name == target_preset.name
     assert built[0].name != "Bento Mosaic"
+
+
+def test_tailored_questions_client_checklist_ai_title_and_stateless_followup(tmp_path):
+    """Verify tailored input-specific questions, client-requirement checklist, AI brief titles, and cold follow-up history merging."""
+    from ai_engine.agents.instant_intake import build_instant_intake_snapshot
+    from ai_engine.schemas import ClientMessage
+    from backend.main import _derive_clean_project_title
+
+    # 1. Questions differ cleanly across distinct project domains and checklist verifies client requirements
+    msg_ecom = ClientMessage(
+        message_id="msg_1",
+        sender="client",
+        text="I need an admin panel where I can add products and manage orders, plus payment integration.",
+    )
+    snap_ecom = build_instant_intake_snapshot(
+        project_id="proj_q_ecom", full_history=[msg_ecom]
+    )
+    q_ecom = snap_ecom["clarification_questions"]
+    d_ecom = snap_ecom["deliverables"]
+
+    msg_clinic = ClientMessage(
+        message_id="msg_1",
+        sender="client",
+        text="We need a dental clinic website with online appointment booking and patient profiles.",
+    )
+    snap_clinic = build_instant_intake_snapshot(
+        project_id="proj_q_clinic", full_history=[msg_clinic]
+    )
+    q_clinic = snap_clinic["clarification_questions"]
+    d_clinic = snap_clinic["deliverables"]
+
+    assert [q["question"] for q in q_ecom] != [q["question"] for q in q_clinic]
+    assert any("payment" in q["question"].lower() or "admin" in q["question"].lower() for q in q_ecom)
+    assert any("appointment" in q["question"].lower() or "booking" in q["question"].lower() for q in q_clinic)
+    assert all("Implement and verify" not in d["description"] for d in d_ecom + d_clinic)
+    assert any(
+        "confirm" in d["title"].lower() or "verify client requirement" in d["description"].lower()
+        for d in d_ecom
+    )
+
+    # 2. _derive_clean_project_title upgrades placeholder titles with AI project_brief.project_title
+    upgraded_title = _derive_clean_project_title(
+        {
+            "project_brief": {"project_title": "Apparel E-Commerce & Admin Portal"},
+            "design": {"intelligence": {"website_type": "E-Commerce Storefront"}},
+            "requirements": [],
+        },
+        existing_title="Budget Expectation Project",
+    )
+    assert upgraded_title == "Apparel E-Commerce & Admin Portal"
+
+    # 3. Follow-up /api/analyze merges previous client message + newly added message over stateless HTTP
+    orchestrator_v1 = _build_stub_orchestrator(tmp_path / "cold1")
+    app_backend = create_backend_app(
+        gateway=AIEngineGateway(mode="http", http_client=TestClient(create_ai_app(orchestrator_v1))),
+        store=BackendStore(tmp_path / "followup_cold.db"),
+    )
+    client = TestClient(app_backend)
+    init_res = client.post(
+        "/api/analyze",
+        json={
+            "project_id": "proj_cold_followup",
+            "user_id": "guest",
+            "new_message": "We need a dental clinic website with online appointment booking.",
+            "generate_images": False,
+        },
+    )
+    assert init_res.status_code == 200
+    assert init_res.json()["analysis_version"] == 1
+
+    # Replace orchestrator with fresh empty memory_store (simulating cold serverless HTTP instance)
+    orchestrator_cold = _build_stub_orchestrator(tmp_path / "cold2")
+    app_backend_cold = create_backend_app(
+        gateway=AIEngineGateway(mode="http", http_client=TestClient(create_ai_app(orchestrator_cold))),
+        store=BackendStore(tmp_path / "followup_cold.db"),
+    )
+    client_cold = TestClient(app_backend_cold)
+    followup_res = client_cold.post(
+        "/api/analyze",
+        json={
+            "project_id": "proj_cold_followup",
+            "user_id": "guest",
+            "new_message": "Our budget is $3,500 and we need mobile responsive forms.",
+            "generate_images": False,
+        },
+    )
+    assert followup_res.status_code == 200
+    body = followup_res.json()
+    assert body["analysis_version"] == 2
+    assert len(body["message_history"]) == 2
+    assert "dental clinic" in body["message_history"][0]["text"].lower()
+    assert "$3,500" in body["message_history"][1]["text"]
+
+
+def test_vercel_client_driven_jobs_cold_refresh_reanalyze_and_fallback_intake(tmp_path, monkeypatch):
+    """Verify Vercel client_driven mode never triggers 422 on instant_partial or 404 on cold ai_engine instances."""
+    monkeypatch.setenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "1")
+    db = BackendStore(tmp_path / "vercel_flow.db")
+    orch_v1 = _build_stub_orchestrator(tmp_path / "v1")
+    ai_http = TestClient(create_ai_app(orch_v1))
+    backend_app = create_backend_app(
+        gateway=AIEngineGateway(mode="http", http_client=ai_http),
+        store=db,
+    )
+    client = TestClient(backend_app)
+
+    # 1. Verify isolated fallback instant intake directly (simulating ImportError when ai_engine is remote)
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_ai_engine_import(name, *args, **kwargs):
+        if name.startswith("ai_engine"):
+            raise ImportError("simulated isolated Vercel backend service")
+        return real_import(name, *args, **kwargs)
+
+    gateway_isolated = AIEngineGateway(mode="http", http_client=ai_http)
+    monkeypatch.setattr(builtins, "__import__", _block_ai_engine_import)
+    fallback_snap = gateway_isolated.build_instant_intake(
+        {
+            "project_id": "proj_vercel_fb",
+            "new_message": "I want a mobile app for fitness enthusiasts. Users should be able to track workouts, set goals and monitor their progress.",
+        }
+    )
+    monkeypatch.undo()
+    monkeypatch.setenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "1")
+
+    # Word "Users" must NOT trigger Budget Expectation (Confirmed) via "rs" substring
+    assert not any(
+        r["category"] == "budget" and r["status"] == "confirmed"
+        for r in fallback_snap["requirements"]
+    )
+    # Clarity defaults must have 6 dimensions and > 0 score immediately (not 0% blank)
+    assert fallback_snap["clarity"]["overall_score"] > 0
+    assert len(fallback_snap["clarity"]["dimensions"]) == 6
+    assert len(fallback_snap["clarification_questions"]) >= 1
+    assert len(fallback_snap["deliverables"]) >= 1
+    assert len(fallback_snap["design"]["concepts"]) == 5
+    assert fallback_snap["design"]["intelligence"]["primary_purpose"]
+    assert fallback_snap["summary"].strip().lower() != (
+        "i want a mobile app for fitness enthusiasts. users should be able to track workouts, set goals and monitor their progress."
+    )
+
+    # 1b. Verify Healthcare prompt atomic classification & synthesized summary on fallback + extractor
+    hc_msg = (
+        "We need a website where patients can find doctors and book appointments. "
+        "It should also allow doctors to manage their schedules."
+    )
+    monkeypatch.setattr(builtins, "__import__", _block_ai_engine_import)
+    hc_snap = gateway_isolated.build_instant_intake({"project_id": "proj_hc_fb", "new_message": hc_msg})
+    monkeypatch.undo()
+    monkeypatch.setenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "1")
+    assert hc_snap["project_title"] == "Healthcare Appointment Platform"
+    assert hc_snap["summary"].startswith("Healthcare Appointment Platform:")
+    hc_confirmed_titles = " ".join(r["title"].lower() for r in hc_snap["requirements"] if r["status"] == "confirmed")
+    assert "find doctors" in hc_confirmed_titles
+    assert "book appointments" in hc_confirmed_titles
+    assert len([r for r in hc_snap["requirements"] if r["status"] == "missing"]) >= 4
+
+    # 1c. Verify RequirementExtractor deterministically fills missed features & missing pillars on first pass
+    from ai_engine.agents.requirement_extractor import _finalize_requirements, _LLMRequirementDraft
+    from ai_engine.agents._common import LLMQuoteDraft
+    from ai_engine.schemas import ClientMessage
+
+    sparse_llm_draft = [
+        _LLMRequirementDraft(
+            category="features",
+            title="Patient Doctor Search",
+            description="Patient Doctor Search (features).",
+            status="confirmed",
+            evidence=[LLMQuoteDraft(message_id="msg_1", quote="patients can find doctors")],
+        )
+    ]
+    finalized = _finalize_requirements(
+        sparse_llm_draft,
+        [ClientMessage(message_id="msg_1", sender="client", text=hc_msg)],
+    )
+    confirmed_strs = [r.title.lower() for r in finalized if r.status == "confirmed"]
+    missing_cats = {r.category for r in finalized if r.status == "missing"}
+    assert any("book appointments" in t for t in confirmed_strs)
+    assert any("manage their schedules" in t for t in confirmed_strs)
+    assert {"budget", "timeline", "constraints", "content", "responsibilities"}.issubset(missing_cats)
+
+    # 2. Client-driven /api/jobs/analyze followed immediately by followup_endpoint /api/analyze (must NOT 422!)
+    job_res = client.post(
+        "/api/jobs/analyze",
+        json={
+            "project_id": "proj_vercel_1",
+            "user_id": "guest",
+            "new_message": "We need a modern dental clinic website with online appointment booking.",
+        },
+    )
+    assert job_res.status_code == 202, job_res.text
+    job_body = job_res.json()
+    assert job_body["execution_mode"] == "client_driven"
+    assert job_body["followup_endpoint"] == "/api/analyze"
+
+    followup_res = client.post(
+        job_body["followup_endpoint"],
+        json=job_body["followup_payload"],
+    )
+    assert followup_res.status_code == 200, followup_res.text
+    full_body = followup_res.json()
+    assert full_body["analysis_version"] == 1
+    assert len(full_body["clarity"]["dimensions"]) == 6
+    assert len(full_body["design"]["concepts"]) == 5
+
+    # 3. Swap in a completely cold/empty ai_engine container to simulate serverless worker rotation
+    cold_orch = _build_stub_orchestrator(tmp_path / "cold_worker")
+    cold_backend_app = create_backend_app(
+        gateway=AIEngineGateway(mode="http", http_client=TestClient(create_ai_app(cold_orch))),
+        store=db,
+    )
+    cold_client = TestClient(cold_backend_app)
+
+    # Refresh Evidence & Project Clarity on cold ai_engine must NOT 404
+    ref_clarity = cold_client.post(
+        "/api/projects/proj_vercel_1/refresh-section",
+        json={"section": "clarity", "generate_images": False},
+    )
+    assert ref_clarity.status_code == 200, ref_clarity.text
+
+    # Client-driven Re-analyse, Show More Designs, and Clarifications must NOT NameError or 404
+    rj = cold_client.post(
+        "/api/jobs/reanalyze",
+        json={"project_id": "proj_vercel_1", "user_id": "guest", "generate_images": False},
+    )
+    assert rj.status_code == 202, rj.text
+    rj_exec = cold_client.post(rj.json()["followup_endpoint"], json=rj.json()["followup_payload"])
+    assert rj_exec.status_code == 200, rj_exec.text
+    assert rj_exec.json()["analysis_version"] == 2
+
+    mj = cold_client.post(
+        "/api/jobs/design-concepts/more",
+        json={"project_id": "proj_vercel_1", "count": 5, "generate_images": False},
+    )
+    assert mj.status_code == 202, mj.text
+    mj_exec = cold_client.post(mj.json()["followup_endpoint"], json=mj.json()["followup_payload"])
+    assert mj_exec.status_code == 200, mj_exec.text
+    assert mj_exec.json()["total_concepts"] >= 10
+
+    cj = cold_client.post(
+        "/api/jobs/clarifications",
+        json={
+            "project_id": "proj_vercel_1",
+            "user_id": "guest",
+            "answers": [{"question": "Budget?", "answer": "$3,500"}],
+            "reanalyze": True,
+            "generate_images": False,
+        },
+    )
+    assert cj.status_code == 202, cj.text
+    cj_exec = cold_client.post(cj.json()["followup_endpoint"], json=cj.json()["followup_payload"])
+    assert cj_exec.status_code == 200, cj_exec.text
+
+    # 4. Cold retry-image & binary fallback image serving via persisted image_data_url
+    retry_res = cold_client.post("/api/projects/proj_vercel_1/designs/concept_1/retry-image")
+    assert retry_res.status_code == 200, retry_res.text
+    retried_concept = retry_res.json()["concept"]
+    assert retried_concept["image_status"] == "generated"
+    assert (retried_concept.get("image_data_url") or "").startswith("data:image/")
+
+    # Even if ai_engine memory store has nothing (simulating another cold instance), /image serves decoded bytes
+    empty_ai = create_ai_app(_build_stub_orchestrator(tmp_path / "empty_img_node"))
+    cold_img_backend = create_backend_app(
+        gateway=AIEngineGateway(mode="http", http_client=TestClient(empty_ai)),
+        store=db,
+    )
+    cold_img_client = TestClient(cold_img_backend)
+    img_res = cold_img_client.get("/api/projects/proj_vercel_1/designs/concept_1/image")
+    assert img_res.status_code == 200
+    assert img_res.headers["content-type"].startswith("image/")
+    assert len(img_res.content) > 40
+
+
+def test_signup_logout_login_persistence_and_cold_container_recovery(
+    tmp_path, monkeypatch
+):
+    """Verify signup -> logout -> login succeeds locally and across cold serverless DBs."""
+    monkeypatch.setenv("CLARIVIO_SECRET_KEY", "clarivio-test-shared-secret-key")
+    orch_a = _build_stub_orchestrator(tmp_path / "auth_a")
+    client_a = TestClient(
+        create_backend_app(
+            gateway=AIEngineGateway(mode="in_process", orchestrator=orch_a),
+            store=BackendStore(tmp_path / "container_a.db"),
+        )
+    )
+
+    # 1. User signs up
+    signup_res = client_a.post(
+        "/api/auth/signup",
+        json={
+            "fullName": "Aarav Menon",
+            "username": "aarav_m",
+            "email": "Aarav@Clarivio.test",
+            "password": "MySecurePassword1!",
+        },
+    )
+    assert signup_res.status_code == 200, signup_res.text
+    signed_user = signup_res.json()
+    assert signed_user["email"] == "aarav@clarivio.test"
+    assert signed_user.get("sessionToken")
+    assert signed_user.get("credentialToken", "").startswith("clv_acct_1.")
+
+    # 2. User signs out (only revokes active session, account remains)
+    logout_res = client_a.post(
+        "/api/auth/logout",
+        headers={"Authorization": f"Bearer {signed_user['sessionToken']}"},
+    )
+    assert logout_res.status_code == 200
+
+    # 3. Same container login succeeds; wrong password still fails 401
+    assert (
+        client_a.post(
+            "/api/auth/login",
+            json={"email": "aarav@clarivio.test", "password": "WrongPassword!"},
+        ).status_code
+        == 401
+    )
+    same_db_login = client_a.post(
+        "/api/auth/login",
+        json={"email": "aarav@clarivio.test", "password": "MySecurePassword1!"},
+    )
+    assert same_db_login.status_code == 200, same_db_login.text
+    assert same_db_login.json()["userId"] == signed_user["userId"]
+
+    # 4. Simulated cold serverless container B (empty /tmp DB, same CLARIVIO_SECRET_KEY)
+    orch_b = _build_stub_orchestrator(tmp_path / "auth_b")
+    store_b = BackendStore(tmp_path / "container_b.db")
+    # Even if an intermediate authenticated request previously created a placeholder row
+    with store_b._lock:
+        store_b._ensure_user_row_locked(signed_user["userId"], allow_hydrate=True)
+    client_b = TestClient(
+        create_backend_app(
+            gateway=AIEngineGateway(mode="in_process", orchestrator=orch_b),
+            store=store_b,
+        )
+    )
+
+    # Wrong password with valid credentialToken STILL returns 401
+    bad_pw_cold = client_b.post(
+        "/api/auth/login",
+        json={
+            "email": "aarav@clarivio.test",
+            "password": "WrongPassword!",
+            "credentialToken": signed_user["credentialToken"],
+        },
+    )
+    assert bad_pw_cold.status_code == 401
+
+    # Registered password with credentialToken rehydrates and logs in cleanly
+    ok_cold = client_b.post(
+        "/api/auth/login",
+        json={
+            "email": "aarav@clarivio.test",
+            "password": "MySecurePassword1!",
+            "credentialToken": signed_user["credentialToken"],
+        },
+    )
+    assert ok_cold.status_code == 200, ok_cold.text
+    assert ok_cold.json()["userId"] == signed_user["userId"]
+    assert ok_cold.json()["email"] == "aarav@clarivio.test"
+
+    # 5. Password change rotates credentialToken cleanly
+    cold_token = ok_cold.json()["sessionToken"]
+    pw_res = client_b.post(
+        f"/api/users/{signed_user['userId']}/password",
+        headers={"Authorization": f"Bearer {cold_token}"},
+        json={
+            "currentPassword": "MySecurePassword1!",
+            "newPassword": "UpdatedPassword2!",
+        },
+    )
+    assert pw_res.status_code == 200, pw_res.text
+    new_cred_token = pw_res.json().get("credentialToken", "")
+    assert new_cred_token.startswith("clv_acct_1.")
+
+    orch_c = _build_stub_orchestrator(tmp_path / "auth_c")
+    client_c = TestClient(
+        create_backend_app(
+            gateway=AIEngineGateway(mode="in_process", orchestrator=orch_c),
+            store=BackendStore(tmp_path / "container_c.db"),
+        )
+    )
+    assert (
+        client_c.post(
+            "/api/auth/login",
+            json={
+                "email": "aarav@clarivio.test",
+                "password": "MySecurePassword1!",
+                "credentialToken": new_cred_token,
+            },
+        ).status_code
+        == 401
+    )
+    assert (
+        client_c.post(
+            "/api/auth/login",
+            json={
+                "email": "aarav@clarivio.test",
+                "password": "UpdatedPassword2!",
+                "credentialToken": new_cred_token,
+            },
+        ).status_code
+        == 200
+    )
+
+
+def test_ai_preferences_response_style_creativity_and_fast_text_first_client_driven(
+    tmp_path, monkeypatch
+):
+    """Verify AI Response Style & Creativity Level alter LLM prompts/temps & client_driven streams images separately."""
+    recorded_calls: list[dict] = []
+
+    class _CapturingStub(_BackendStubOllamaClient):
+        def chat(self, *, messages, options=None, **kwargs):
+            recorded_calls.append(
+                {
+                    "system": messages[0]["content"] if messages else "",
+                    "temperature": (options or {}).get("temperature"),
+                }
+            )
+            return super().chat(messages=messages, **kwargs)
+
+    config = AIConfig(
+        storage_path=tmp_path / "ai_prefs_projects.json",
+        generated_images_dir=tmp_path / "ai_prefs_images",
+    )
+    model_client = OllamaModelClient(config=config, client=_CapturingStub())
+    orchestrator = ClarivioOrchestrator(
+        model_client=model_client,
+        memory_store=ProjectMemoryStore(storage_path=config.storage_path),
+        image_generator=ImageGeneratorService(
+            config=config,
+            provider_fn=lambda prompt, w, h, seed: (_MINIMAL_PNG_BYTES, "stub-image-gen"),
+        ),
+    )
+    db = BackendStore(tmp_path / "ai_prefs.db")
+    user = db.create_user(
+        full_name="Prefs Tester",
+        username="prefs_tester",
+        email="prefs@clarivio.test",
+        password="Password123!",
+    )
+    db.save_user_preferences(
+        user["userId"],
+        {
+            "ai": {
+                "responseStyle": "Creative",
+                "creativityLevel": 0.9,
+            }
+        },
+    )
+
+    monkeypatch.setenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "1")
+    client = TestClient(
+        create_backend_app(
+            gateway=AIEngineGateway(mode="http", http_client=TestClient(create_ai_app(orchestrator))),
+            store=db,
+        )
+    )
+
+    job_res = client.post(
+        "/api/jobs/analyze",
+        json={
+            "user_id": user["userId"],
+            "new_message": "I need a property listing website for buying and renting houses. I also want an admin dashboard.",
+        },
+    )
+    assert job_res.status_code == 202, job_res.text
+    job_body = job_res.json()
+    assert job_body["execution_mode"] == "client_driven"
+    assert job_body["stream_images"] is True
+    # Text stage runs WITHOUT waiting on 5 image generations
+    assert job_body["followup_payload"]["generate_images"] is False
+    assert job_body["followup_payload"]["ai_preferences"]["responseStyle"] == "Creative"
+    assert job_body["followup_payload"]["ai_preferences"]["creativityLevel"] == 0.9
+
+    # Instant intake classifies property listing as Real Estate Listing Portal, not Dashboard Web Application
+    assert job_body["partial_result"]["project_title"] == "Real Estate Listing Portal"
+
+    followup_res = client.post(
+        job_body["followup_endpoint"],
+        json=job_body["followup_payload"],
+    )
+    assert followup_res.status_code == 200, followup_res.text
+    assert recorded_calls, "Expected live stub chat calls to inspect prompt & temperature"
+    assert any("Response style (Creative)" in c["system"] for c in recorded_calls)
+    assert any((c["temperature"] or 0) >= 0.55 for c in recorded_calls)
+    assert any(abs((c["temperature"] or 0) - 0.9) < 1e-6 for c in recorded_calls)
+
+    # Background retry-image endpoint generates image on demand for client_driven streaming
+    pid = job_body["project_id"]
+    img_retry = client.post(
+        f"/api/projects/{pid}/designs/concept_1/retry-image",
+        json={"design_suite": followup_res.json().get("design")},
+    )
+    assert img_retry.status_code == 200, img_retry.text
+    assert img_retry.json()["concept"]["image_status"] == "generated"
+
+
 
 
 
