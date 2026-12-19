@@ -15,6 +15,8 @@ Coordinates:
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -54,7 +56,7 @@ from ai_engine.curated_designs import (
 )
 from ai_engine.image_generator import ImageGeneratorService
 from ai_engine.memory_store import ProjectMemoryStore
-from ai_engine.model import OllamaModelClient
+from ai_engine.model import OllamaModelClient, use_ai_preferences
 from ai_engine.schemas import (
     AnalyzeProjectRequest,
     ClientMessage,
@@ -232,7 +234,11 @@ class ClarivioOrchestrator:
     def health_check(self, *, require_model: bool = False) -> dict[str, Any]:
         """Check local Ollama connectivity, model readiness, and image provider."""
         details = self.model_client.check_health(require_model=require_model)
-        details["image_provider"] = self.image_generator.resolve_provider_name()
+        active_provider = self.image_generator.resolve_provider_name()
+        details["image_provider"] = active_provider
+        details["image_credentials_configured"] = self.image_generator.has_credentials(
+            active_provider
+        )
         return details
 
     def get_project_analysis(self, project_id: str) -> ProjectAnalysisOutput | None:
@@ -262,12 +268,21 @@ class ClarivioOrchestrator:
 
     @staticmethod
     def _history_cache_key(
-        model_name: str, full_history: list[ClientMessage]
+        model_name: str,
+        full_history: list[ClientMessage],
+        ai_preferences: dict[str, Any] | None = None,
     ) -> str:
         canonical = "|".join(
             f"{m.sender}:{' '.join(m.text.split()).lower()}" for m in full_history
         )
-        return hashlib.sha256(f"{model_name}:{canonical}".encode("utf-8")).hexdigest()
+        pref_suffix = ""
+        if isinstance(ai_preferences, dict) and ai_preferences:
+            style = str(ai_preferences.get("responseStyle") or "Professional").strip()
+            creativity = round(float(ai_preferences.get("creativityLevel", 0.3)), 2)
+            strict = bool(ai_preferences.get("evidenceStrictMode", True))
+            behavior = " ".join(str(ai_preferences.get("defaultBehavior") or "").split())
+            pref_suffix = f"|pref:{style}:{creativity}:{strict}:{behavior}"
+        return hashlib.sha256(f"{model_name}:{canonical}{pref_suffix}".encode("utf-8")).hexdigest()
 
     def build_cache_key(self, request: AnalyzeProjectRequest) -> str:
         """Compute canonical SHA-256 analysis cache key for the incoming request."""
@@ -286,7 +301,11 @@ class ClarivioOrchestrator:
             existing_history=prior_history,
             previous_analysis=prior_analysis,
         )
-        return self._history_cache_key(self.model_client.config.model_name, full_history)
+        return self._history_cache_key(
+            self.model_client.config.effective_model_name,
+            full_history,
+            request.ai_preferences,
+        )
 
     def build_instant_intake(self, request: AnalyzeProjectRequest) -> dict[str, Any]:
         """Generate a <20ms strictly verbatim-grounded intake snapshot before Qwen runs."""
@@ -311,7 +330,7 @@ class ClarivioOrchestrator:
         return build_instant_intake_snapshot(
             project_id=request.project_id,
             full_history=full_history,
-            model_used=self.model_client.config.model_name,
+            model_used=self.model_client.config.effective_model_name,
             analysis_version=analysis_version,
         )
 
@@ -389,6 +408,24 @@ class ClarivioOrchestrator:
         preserve_user_edits: bool = True,
     ) -> ProjectAnalysisOutput:
         """Run the fast page-ordered workflow: New Request -> Clarity -> Questions -> Visuals -> Brief -> Images."""
+        with use_ai_preferences(request.ai_preferences):
+            return self._analyze_project_impl(
+                request,
+                persist=persist,
+                think=think,
+                on_progress=on_progress,
+                preserve_user_edits=preserve_user_edits,
+            )
+
+    def _analyze_project_impl(
+        self,
+        request: AnalyzeProjectRequest,
+        *,
+        persist: bool = True,
+        think: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        preserve_user_edits: bool = True,
+    ) -> ProjectAnalysisOutput:
         prior_analysis = request.previous_analysis or self.memory_store.get_analysis(
             request.project_id
         )
@@ -408,7 +445,7 @@ class ClarivioOrchestrator:
         analysis_version = (
             prior_analysis.analysis_version + 1 if prior_analysis is not None else 1
         )
-        model_used = self.model_client.config.model_name
+        model_used = self.model_client.config.effective_model_name
         prior_deliverables = (
             prior_analysis.deliverables
             if (prior_analysis is not None and preserve_user_edits)
@@ -422,7 +459,9 @@ class ClarivioOrchestrator:
             else None
         )
 
-        cache_key = self._history_cache_key(model_used, full_history)
+        cache_key = self._history_cache_key(
+            model_used, full_history, request.ai_preferences
+        )
         bypass_cache = request.force_refresh or request.regenerate_design
         if request.force_refresh:
             with self._cache_lock:
@@ -469,50 +508,64 @@ class ClarivioOrchestrator:
             client_msgs = [m for m in full_history if m.sender == "client"]
             combined_client_text = " ".join(m.text for m in client_msgs)
 
-            # Stage 1: Page 1 (New Request) + base 6-area Clarity scores + fast-first defaults
-            extraction = self.requirement_extractor.extract(full_history, think=think)
-            seeded_vague = _detect_vague_terms(client_msgs)
-            seeded_questions, seeded_deliverables = build_fast_questions_and_deliverables(
-                client_messages=client_msgs,
-                requirements=extraction.requirements,
-                vague_words=seeded_vague,
-                previous_deliverables=prior_deliverables,
-            )
-            seeded_design = preserved_existing_design or build_curated_design_suite(
-                combined_client_text,
-                project_id=request.project_id,
-                report_version=analysis_version,
-                extraction=extraction,
-            )
+            # Wave 1 (parallel): Run Requirement Extractor + Ambiguity Detector concurrently
+            with ThreadPoolExecutor(max_workers=2) as wave1_pool:
+                extraction_future = wave1_pool.submit(
+                    copy_context().run,
+                    self.requirement_extractor.extract,
+                    full_history,
+                    think=think,
+                )
+                ambiguity_future = wave1_pool.submit(
+                    copy_context().run,
+                    self.ambiguity_detector.detect,
+                    full_history,
+                    think=think,
+                )
+                extraction = extraction_future.result()
 
-            _emit_progress(
-                on_progress,
-                stage="new_request",
-                message="Requirement summary and classification ready. Reviewing clarity details...",
-                ready_stages=["new_request"],
-                pending_pages=[
-                    "clarity_hub",
-                    "questions_checklist",
-                    "visual_resources",
-                    "project_brief",
-                ],
-                partial_analysis=_build_partial_analysis_snapshot(
-                    project_id=request.project_id,
-                    analysis_version=analysis_version,
-                    model_used=model_used,
-                    full_history=full_history,
-                    summary=extraction.summary,
+                seeded_vague = _detect_vague_terms(client_msgs)
+                seeded_questions, seeded_deliverables = build_fast_questions_and_deliverables(
+                    client_messages=client_msgs,
                     requirements=extraction.requirements,
-                    clarity=extraction.clarity,
                     vague_words=seeded_vague,
-                    deliverables=seeded_deliverables,
-                    clarification_questions=seeded_questions,
-                    design=seeded_design,
-                ),
-            )
+                    previous_deliverables=prior_deliverables,
+                )
+                seeded_design = preserved_existing_design or build_curated_design_suite(
+                    combined_client_text,
+                    project_id=request.project_id,
+                    report_version=analysis_version,
+                    extraction=extraction,
+                )
 
-            # Stage 2: Page 2 (Clarity Hub) vague word detection & contradiction audit
-            ambiguity = self.ambiguity_detector.detect(full_history, think=think)
+                _emit_progress(
+                    on_progress,
+                    stage="new_request",
+                    message="Requirement summary and classification ready. Reviewing clarity details...",
+                    ready_stages=["new_request"],
+                    pending_pages=[
+                        "clarity_hub",
+                        "questions_checklist",
+                        "visual_resources",
+                        "project_brief",
+                    ],
+                    partial_analysis=_build_partial_analysis_snapshot(
+                        project_id=request.project_id,
+                        analysis_version=analysis_version,
+                        model_used=model_used,
+                        full_history=full_history,
+                        summary=extraction.summary,
+                        requirements=extraction.requirements,
+                        clarity=extraction.clarity,
+                        vague_words=seeded_vague,
+                        deliverables=seeded_deliverables,
+                        clarification_questions=seeded_questions,
+                        design=seeded_design,
+                    ),
+                )
+
+                ambiguity = ambiguity_future.result()
+
             _emit_progress(
                 on_progress,
                 stage="clarity_hub",
@@ -539,90 +592,98 @@ class ClarivioOrchestrator:
                 ),
             )
 
-            # Stage 3: Page 4 (Questions & Checklist) + Page 6 (Scope) independently before visual AI
-            advisor = self.advisor_agent.advise(
-                full_history,
-                extraction=extraction,
-                ambiguity=ambiguity,
-                think=think,
-            )
-            deliverables = self.deliverables_agent.generate(
-                full_history,
-                extraction=extraction,
-                previous_deliverables=prior_deliverables,
-                think=think,
-            )
-            comparison = self.scope_tracker.compare(
-                previous_analysis=prior_analysis,
-                full_history=full_history,
-                new_extraction=extraction,
-                new_deliverables=deliverables,
-                new_contradictions=ambiguity.contradictions,
-                think=think,
-            )
-            _emit_progress(
-                on_progress,
-                stage="questions_checklist",
-                message="Questions and checklist ready. Refining visual design concepts...",
-                ready_stages=["new_request", "clarity_hub", "questions_checklist"],
-                pending_pages=["visual_resources", "project_brief"],
-                partial_analysis=_build_partial_analysis_snapshot(
-                    project_id=request.project_id,
-                    analysis_version=analysis_version,
-                    model_used=model_used,
+            # Wave 2 (parallel): Advisor + Deliverables + Visual Design concepts concurrently
+            should_generate_design = existing_design is None or request.regenerate_design
+            with ThreadPoolExecutor(max_workers=3) as wave2_pool:
+                advisor_future = wave2_pool.submit(
+                    copy_context().run,
+                    self.advisor_agent.advise,
+                    full_history,
+                    extraction=extraction,
+                    ambiguity=ambiguity,
+                    think=think,
+                )
+                deliverables_future = wave2_pool.submit(
+                    copy_context().run,
+                    self.deliverables_agent.generate,
+                    full_history,
+                    extraction=extraction,
+                    previous_deliverables=prior_deliverables,
+                    think=think,
+                )
+                design_future = (
+                    wave2_pool.submit(
+                        copy_context().run,
+                        self.design_agent.generate,
+                        full_history,
+                        extraction=extraction,
+                        project_id=request.project_id,
+                        report_version=analysis_version,
+                        think=think,
+                        use_cache=not bypass_cache,
+                    )
+                    if should_generate_design
+                    else None
+                )
+                advisor = advisor_future.result()
+                deliverables = deliverables_future.result()
+                comparison = self.scope_tracker.compare(
+                    previous_analysis=prior_analysis,
                     full_history=full_history,
-                    summary=extraction.summary,
-                    requirements=extraction.requirements,
-                    clarity=extraction.clarity,
-                    vague_words=ambiguity.vague_words,
-                    contradictions=ambiguity.contradictions,
-                    deliverables=deliverables,
-                    clarification_questions=advisor.clarification_questions,
-                    freelancer_suggestions=advisor.freelancer_suggestions,
-                    design=seeded_design,
-                    comparison=comparison,
-                ),
-            )
+                    new_extraction=extraction,
+                    new_deliverables=deliverables,
+                    new_contradictions=ambiguity.contradictions,
+                    think=think,
+                )
+                _emit_progress(
+                    on_progress,
+                    stage="questions_checklist",
+                    message="Questions and checklist ready. Refining visual design concepts...",
+                    ready_stages=["new_request", "clarity_hub", "questions_checklist"],
+                    pending_pages=["visual_resources", "project_brief"],
+                    partial_analysis=_build_partial_analysis_snapshot(
+                        project_id=request.project_id,
+                        analysis_version=analysis_version,
+                        model_used=model_used,
+                        full_history=full_history,
+                        summary=extraction.summary,
+                        requirements=extraction.requirements,
+                        clarity=extraction.clarity,
+                        vague_words=ambiguity.vague_words,
+                        contradictions=ambiguity.contradictions,
+                        deliverables=deliverables,
+                        clarification_questions=advisor.clarification_questions,
+                        freelancer_suggestions=advisor.freelancer_suggestions,
+                        design=seeded_design,
+                        comparison=comparison,
+                    ),
+                )
 
-            # Stage 4: Page 3 (Visual Resource) strategy + 5 concise concept specs
-            if existing_design is None:
-                design = self.design_agent.generate(
-                    full_history,
-                    extraction=extraction,
-                    project_id=request.project_id,
-                    report_version=analysis_version,
-                    think=think,
-                    use_cache=not bypass_cache,
-                )
-                if self.image_generator._custom_provider_fn is None:
-                    design = attach_curated_templates(
-                        design, client_text=combined_client_text, extraction=extraction
+                # Stage 4: Page 3 (Visual Resource) strategy + 5 concise concept specs
+                if existing_design is None:
+                    design = design_future.result()
+                    if self.image_generator._custom_provider_fn is None:
+                        design = attach_curated_templates(
+                            design, client_text=combined_client_text, extraction=extraction
+                        )
+                    needs_images = request.generate_images
+                elif request.regenerate_design:
+                    regenerated = design_future.result()
+                    if self.image_generator._custom_provider_fn is None:
+                        regenerated = attach_curated_templates(
+                            regenerated, client_text=combined_client_text, extraction=extraction
+                        )
+                    design = (
+                        _preserve_custom_concepts(regenerated, existing_design)
+                        if preserve_user_edits
+                        else regenerated
                     )
-                needs_images = request.generate_images
-            elif request.regenerate_design:
-                regenerated = self.design_agent.generate(
-                    full_history,
-                    extraction=extraction,
-                    project_id=request.project_id,
-                    report_version=analysis_version,
-                    think=think,
-                    use_cache=not bypass_cache,
-                )
-                if self.image_generator._custom_provider_fn is None:
-                    regenerated = attach_curated_templates(
-                        regenerated, client_text=combined_client_text, extraction=extraction
+                    needs_images = request.generate_images
+                else:
+                    design = existing_design
+                    needs_images = request.generate_images and any(
+                        c.image_status == "pending" for c in design.concepts
                     )
-                design = (
-                    _preserve_custom_concepts(regenerated, existing_design)
-                    if preserve_user_edits
-                    else regenerated
-                )
-                needs_images = request.generate_images
-            else:
-                design = existing_design
-                needs_images = request.generate_images and any(
-                    c.image_status == "pending" for c in design.concepts
-                )
 
             _emit_progress(
                 on_progress,
@@ -849,14 +910,15 @@ class ClarivioOrchestrator:
         )
 
         more_t0 = time.perf_counter()
-        new_concepts = self.design_agent.generate_more(
-            messages,
-            design_suite,
-            project_id=request.project_id,
-            report_version=report_version,
-            count=request.count,
-            think=think,
-        )
+        with use_ai_preferences(request.ai_preferences):
+            new_concepts = self.design_agent.generate_more(
+                messages,
+                design_suite,
+                project_id=request.project_id,
+                report_version=report_version,
+                count=request.count,
+                think=think,
+            )
         more_analysis_ms = round((time.perf_counter() - more_t0) * 1000, 2)
         tpl_t0 = time.perf_counter()
         if self.image_generator._custom_provider_fn is None:
@@ -1066,9 +1128,10 @@ class ClarivioOrchestrator:
         concept_id: str,
         *,
         provider_overrides: dict[str, str] | None = None,
+        design_suite: DesignSuite | None = None,
     ) -> DesignConceptActionResponse:
         """Retry real preview image generation for a single failed or pending concept."""
-        suite = self.memory_store.get_design_suite(project_id)
+        suite = self.memory_store.get_design_suite(project_id) or design_suite
         if suite is None:
             raise KeyError(f"No design suite found for project '{project_id}'.")
 
@@ -1087,11 +1150,13 @@ class ClarivioOrchestrator:
             project_id=project_id,
             intelligence=suite.intelligence,
             bypass_cache=True,
+            slot_index=target_idx,
             provider_overrides=provider_overrides,
         )
         concepts[target_idx] = resolved
         updated_suite = suite.model_copy(update={"concepts": concepts})
-        self.memory_store.save_design_suite(project_id, updated_suite)
+        if self.memory_store.get_analysis(project_id) is not None:
+            self.memory_store.save_design_suite(project_id, updated_suite)
         return DesignConceptActionResponse(
             concept=resolved,
             design_suite=updated_suite,
@@ -1113,23 +1178,28 @@ class ClarivioOrchestrator:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> ProjectAnalysisOutput:
         """Re-run full analysis from stored project messages into a new archived version."""
-        prior = self.memory_store.get_analysis(request.project_id)
-        if prior is None:
-            raise KeyError(f"No existing analysis found for project '{request.project_id}'.")
-
-        messages = list(prior.message_history) or self.memory_store.get_messages(
-            request.project_id
+        prior = self.memory_store.get_analysis(request.project_id) or request.previous_analysis
+        messages = (
+            list(prior.message_history)
+            if prior is not None
+            else (
+                list(request.message_history)
+                or self.memory_store.get_messages(request.project_id)
+            )
         )
         if not messages:
-            raise ValueError(
-                f"No conversation messages found for project '{request.project_id}'."
-            )
+            raise KeyError(f"No existing analysis found for project '{request.project_id}'.")
 
         last_client = next(
             (m for m in reversed(messages) if m.sender == "client"),
             messages[-1],
         )
-        cache_key = self._history_cache_key(self.model_client.config.model_name, messages)
+        prior_msgs_before_last = [m for m in messages if m.message_id != last_client.message_id]
+        cache_key = self._history_cache_key(
+            self.model_client.config.effective_model_name,
+            messages,
+            request.ai_preferences,
+        )
         with self._cache_lock:
             self._analysis_cache.pop(cache_key, None)
 
@@ -1138,12 +1208,13 @@ class ClarivioOrchestrator:
                 project_id=request.project_id,
                 new_message=last_client.text,
                 message_id=last_client.message_id,
-                message_history=messages,
+                message_history=prior_msgs_before_last if prior is None else messages,
                 previous_analysis=prior,
                 regenerate_design=True,
                 generate_images=request.generate_images,
                 force_refresh=True,
                 provider_overrides=request.provider_overrides,
+                ai_preferences=request.ai_preferences,
             ),
             persist=persist,
             think=think,
@@ -1159,19 +1230,60 @@ class ClarivioOrchestrator:
         think: bool = False,
     ) -> ProjectAnalysisOutput:
         """Regenerate only the requested section and its direct dependent brief."""
-        prior = self.memory_store.get_analysis(request.project_id)
-        if prior is None:
-            raise KeyError(f"No existing analysis found for project '{request.project_id}'.")
+        with use_ai_preferences(request.ai_preferences):
+            return self._refresh_section_impl(request, persist=persist, think=think)
 
-        messages = list(prior.message_history) or self.memory_store.get_messages(
-            request.project_id
+    def _refresh_section_impl(
+        self,
+        request: RefreshSectionRequest,
+        *,
+        persist: bool = True,
+        think: bool = False,
+    ) -> ProjectAnalysisOutput:
+        prior = self.memory_store.get_analysis(request.project_id) or request.previous_analysis
+        if prior is None:
+            fallback_msgs = list(request.message_history) or self.memory_store.get_messages(
+                request.project_id
+            )
+            if not fallback_msgs:
+                raise KeyError(f"No existing analysis found for project '{request.project_id}'.")
+            last_client = next(
+                (m for m in reversed(fallback_msgs) if m.sender == "client"),
+                fallback_msgs[-1],
+            )
+            prior_msgs = [m for m in fallback_msgs if m.message_id != last_client.message_id]
+            return self.analyze_project(
+                AnalyzeProjectRequest(
+                    project_id=request.project_id,
+                    new_message=last_client.text,
+                    message_id=last_client.message_id,
+                    message_history=prior_msgs,
+                    regenerate_design=(request.section == "visual_resources"),
+                    generate_images=request.generate_images,
+                    force_refresh=True,
+                    provider_overrides=request.provider_overrides,
+                    ai_preferences=request.ai_preferences,
+                ),
+                persist=persist,
+                think=think,
+                preserve_user_edits=request.preserve_user_edits,
+            )
+
+        messages = (
+            list(prior.message_history)
+            or list(request.message_history)
+            or self.memory_store.get_messages(request.project_id)
         )
         if not messages:
             raise ValueError(
                 f"No conversation messages found for project '{request.project_id}'."
             )
 
-        cache_key = self._history_cache_key(self.model_client.config.model_name, messages)
+        cache_key = self._history_cache_key(
+            self.model_client.config.effective_model_name,
+            messages,
+            request.ai_preferences,
+        )
         with self._cache_lock:
             self._analysis_cache.pop(cache_key, None)
 

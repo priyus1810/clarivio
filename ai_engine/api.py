@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+import types
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR.parent))
+try:
+    import ai_engine as _ai_pkg  # noqa: F401
+except ImportError:
+    _ai_pkg = types.ModuleType("ai_engine")
+    _ai_pkg.__path__ = [str(_THIS_DIR)]
+    _ai_pkg.__file__ = str(_THIS_DIR / "__init__.py")
+    sys.modules["ai_engine"] = _ai_pkg
+
 from fastapi import Body, FastAPI, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ai_engine.curated_designs import render_template_svg
 
@@ -17,6 +32,7 @@ from ai_engine.model import (
 from ai_engine.orchestrator import ClarivioOrchestrator
 from ai_engine.schemas import (
     AnalyzeProjectRequest,
+    ClientMessage,
     DeliverableItem,
     DeliverableStatusUpdateRequest,
     DesignConceptActionRequest,
@@ -29,6 +45,7 @@ from ai_engine.schemas import (
     ReanalyzeProjectRequest,
     RefreshSectionName,
     RefreshSectionRequest,
+    RetryDesignImageRequest,
     ShowMoreDesignsRequest,
     ShowMoreDesignsResponse,
 )
@@ -38,6 +55,9 @@ class _RefreshSectionBody(BaseModel):
     section: RefreshSectionName
     generate_images: bool = True
     preserve_user_edits: bool = True
+    provider_overrides: dict[str, str] | None = None
+    previous_analysis: ProjectAnalysisOutput | None = None
+    message_history: list[ClientMessage] = Field(default_factory=list)
 
 
 def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
@@ -120,6 +140,9 @@ def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
                     preserve_user_edits=(
                         body.preserve_user_edits if body is not None else preserve_user_edits
                     ),
+                    provider_overrides=body.provider_overrides if body is not None else None,
+                    previous_analysis=body.previous_analysis if body is not None else None,
+                    message_history=list(body.message_history) if body is not None else [],
                 )
             )
         except KeyError as exc:
@@ -265,11 +288,18 @@ def create_app(orchestrator: ClarivioOrchestrator | None = None) -> FastAPI:
         response_model=DesignConceptActionResponse,
     )
     def retry_design_concept_image_route(
-        project_id: str, concept_id: str
+        project_id: str,
+        concept_id: str,
+        body: RetryDesignImageRequest | None = Body(default=None),
     ) -> DesignConceptActionResponse:
         """Retry image generation for a single design concept."""
         try:
-            return engine.retry_design_concept_image(project_id, concept_id)
+            return engine.retry_design_concept_image(
+                project_id,
+                concept_id,
+                provider_overrides=body.provider_overrides if body is not None else None,
+                design_suite=body.design_suite if body is not None else None,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

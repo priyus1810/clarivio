@@ -36,15 +36,15 @@ _GREETING_PREFIX_RE = re.compile(
 
 _INDUSTRY_TITLES: tuple[tuple[str, str], ...] = (
     (r"\b(?:cafe|bakery|cake|pastry|coffee|restaurant|bistro|food|dining)\b", "Cafe & Bakery Website"),
-    (r"\b(?:dental|dentist|clinic|medical|healthcare|hospital|doctor)\b", "Healthcare & Clinic Portal"),
+    (r"\b(?:dental|dentist|clinic|medical|healthcare|hospital|doctor|doctors|patient|patients|appointment|appointments)\b", "Healthcare Appointment Platform"),
     (r"\b(?:automobile|automotive|vehicle|car|auto|dealership)\b", "Vehicle Exploration Platform"),
+    (r"\b(?:real\s*estate|property|properties|houses?|homes?|rental|renting|buying)\b", "Real Estate Listing Portal"),
     (r"\b(?:ecommerce|e-commerce|shop|store|clothing|boutique|catalog|checkout|apparel)\b", "E-Commerce Storefront"),
     (r"\b(?:portfolio|photography|photographer|architect|artist|personal\s+site|showcase)\b", "Portfolio Showcase Website"),
     (r"\b(?:agency|creative\s+studio|branding|marketing\s+studio)\b", "Creative Agency Website"),
-    (r"\b(?:saas|software|platform|dashboard|app|analytics|cloud)\b", "SaaS Platform & Dashboard"),
-    (r"\b(?:real\s*estate|property|properties|listing|rental)\b", "Real Estate Listing Portal"),
     (r"\b(?:education|course|learning|lms|school|academy|bootcamp|tutor)\b", "Learning & Course Platform"),
     (r"\b(?:booking|appointment|reservation|salon|spa|fitness|gym)\b", "Service & Booking Website"),
+    (r"\b(?:saas|software|platform|dashboard|app|analytics|cloud)\b", "SaaS Platform & Dashboard"),
     (r"\b(?:business|company|corporate|consulting|firm|advisory)\b", "Business Website"),
 )
 
@@ -89,7 +89,7 @@ _RESPONSIBILITIES_RE = re.compile(
 )
 
 _FEATURE_UNIT_RE = re.compile(
-    r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:pages?|sections?|screens?)\b|\b(?:contact\s+form|booking\s+form|order\s+form|callback\s+request\s+form|appointment\s+booking|online\s+(?:ordering|booking|menu|store|shop)|shopping\s+cart|checkout|product\s+listings?|browse\s+categories|search\s+and\s+filtering(?:\s+options)?|user\s+accounts?|personal\s+account\s+dashboards?|role[- ]based\s+access|patient\s+portal|doctor\s+profiles?|doctor\s+bio\s+cards?|insurance\s+faq\s+page|faq\s+page|case\s+studies|pricing\s+tiers|gallery|photo\s+gallery|portfolio\s+grid|blog|admin\s+dashboard|user\s+login|payment\s+integration|crm\s+sync|inventory\s+alerts?|email\s+notifications?|webhooks?|api\s+integration|pricing\s+table|testimonials?|newsletter|google\s+maps?\s+(?:contact\s+section|pickup\s+directions|integration)?)\b",
+    r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:pages?|sections?|screens?)\b|\b(?:contact\s+form|booking\s+form|order\s+form|callback\s+request\s+form|appointment\s+booking|book\s+appointments?|find\s+doctors?|search\s+doctors?|manage\s+(?:their\s+)?schedules?|schedule\s+management|online\s+(?:ordering|booking|menu|store|shop)|shopping\s+cart|checkout|product\s+listings?|browse\s+categories|search\s+and\s+filtering(?:\s+options)?|user\s+accounts?|personal\s+account\s+dashboards?|role[- ]based\s+access|patient\s+portal|doctor\s+profiles?|doctor\s+bio\s+cards?|insurance\s+faq\s+page|faq\s+page|case\s+studies|pricing\s+tiers|gallery|photo\s+gallery|portfolio\s+grid|blog|admin\s+(?:dashboard|panel)|user\s+login|payment\s+integration|track\s+workouts?|set\s+goals|monitor\s+(?:their\s+)?progress|crm\s+sync|inventory\s+alerts?|email\s+notifications?|webhooks?|api\s+integration|pricing\s+table|testimonials?|newsletter|google\s+maps?\s+(?:contact\s+section|pickup\s+directions|integration)?)\b",
     re.IGNORECASE,
 )
 
@@ -306,6 +306,14 @@ def _detect_vague_terms(client_messages: list[ClientMessage]) -> list[VagueTermI
     return vague_words
 
 
+def _detect_topic_label(combined_text: str) -> str:
+    lower = combined_text.lower()
+    for pattern, title in _INDUSTRY_TITLES:
+        if re.search(pattern, lower, re.IGNORECASE):
+            return title.lower()
+    return "project"
+
+
 def build_fast_questions_and_deliverables(
     *,
     client_messages: list[ClientMessage],
@@ -313,8 +321,9 @@ def build_fast_questions_and_deliverables(
     vague_words: list[VagueTermItem],
     previous_deliverables: list[DeliverableItem] | None = None,
 ) -> tuple[list[ClarificationQuestion], list[DeliverableItem]]:
-    """Build grounded clarification questions and deliverables checklist immediately after extraction."""
+    """Build grounded clarification questions and client-requirement checklist immediately after extraction."""
     combined_text = " ".join(m.text for m in client_messages)
+    topic_label = _detect_topic_label(combined_text)
     confirmed_features = [
         r for r in requirements if r.status == "confirmed" and r.category in {"features", "pages", "integrations"}
     ]
@@ -326,54 +335,99 @@ def build_fast_questions_and_deliverables(
     has_responsibilities = bool(_RESPONSIBILITIES_RE.search(combined_text)) or ("responsibilities" not in missing_categories and any(r.category == "responsibilities" and r.status == "confirmed" for r in requirements))
 
     questions: list[ClarificationQuestion] = []
-    if not confirmed_features:
+    if confirmed_features:
+        top_feature = confirmed_features[0].title.strip()
+        second_feature = confirmed_features[1].title.strip() if len(confirmed_features) > 1 else ""
+        feature_phrase = f"{top_feature} and {second_feature}" if second_feature else top_feature
         questions.append(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="features",
-                question="Which specific pages and core features do you need in the first launch?",
+                question=f"For the {topic_label}, what exact user steps or fields are needed inside {feature_phrase}?",
+                why_it_matters=f"Confirms exact functional behaviour for {top_feature.lower()}.",
+                priority="high",
+            )
+        )
+    else:
+        questions.append(
+            ClarificationQuestion(
+                id=f"q_{len(questions) + 1}",
+                target_area="features",
+                question=f"Which specific pages and core workflows must be included in the initial {topic_label} launch?",
                 why_it_matters="Defines concrete scope and functional requirements.",
                 priority="high",
             )
         )
-    if not has_budget:
+
+    lower_text = combined_text.lower()
+    if re.search(r"\b(payment|checkout|pay|stripe|razorpay|upi|billing)\b", lower_text):
+        questions.append(
+            ClarificationQuestion(
+                id=f"q_{len(questions) + 1}",
+                target_area="integrations",
+                question="Which payment providers (e.g., Razorpay, Stripe, UPI, cards) and refund workflows must be supported?",
+                why_it_matters="Confirms checkout gateways, compliance, and transaction fees.",
+                priority="high",
+            )
+        )
+    if re.search(r"\b(admin|dashboard|manage\s+orders|products|inventory|roles?)\b", lower_text) and len(questions) < 5:
+        questions.append(
+            ClarificationQuestion(
+                id=f"q_{len(questions) + 1}",
+                target_area="features",
+                question="How many staff roles will use the admin panel, and what bulk upload or reporting exports do you need?",
+                why_it_matters="Defines admin permissions and operational workflow scope.",
+                priority="medium",
+            )
+        )
+    if re.search(r"\b(book|booking|appointment|reservation|schedule|slot)\b", lower_text) and len(questions) < 5:
+        questions.append(
+            ClarificationQuestion(
+                id=f"q_{len(questions) + 1}",
+                target_area="features",
+                question="Should appointment bookings sync with Google Calendar or trigger automated SMS/email reminders?",
+                why_it_matters="Clarifies scheduling sync and notification integrations.",
+                priority="medium",
+            )
+        )
+    if not has_budget and len(questions) < 5:
         questions.append(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="budget",
-                question="What target budget range have you allocated for this project?",
-                why_it_matters="Helps match features and architecture cleanly.",
+                question=f"What target budget range have you allocated for this {topic_label}?",
+                why_it_matters="Aligns feature depth cleanly with approved investment.",
                 priority="high",
             )
         )
-    if not has_timeline:
+    if not has_timeline and len(questions) < 5:
         questions.append(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="timeline",
-                question="What is your target launch date or preferred delivery timeline?",
-                why_it_matters="Sets milestone pacing and launch schedule.",
+                question=f"What is your target launch date or milestone schedule for the {topic_label}?",
+                why_it_matters="Sets client review checkpoints and launch pacing.",
                 priority="high",
             )
         )
-    if vague_words:
+    if vague_words and len(questions) < 5:
         vague_sample = ", ".join(f"'{v.term}'" for v in vague_words[:2])
         questions.append(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="design",
-                question=f"You mentioned {vague_sample} — can you share 2-3 reference websites matching your preferred style?",
-                why_it_matters="Removes ambiguity from subjective style descriptions.",
+                question=f"You described {vague_sample} — can you share 2 reference websites or brand preferences to match?",
+                why_it_matters="Replaces subjective style terms with concrete visual standards.",
                 priority="medium",
             )
         )
-    if not has_content:
+    if not has_content and len(questions) < 5:
         questions.append(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="content",
-                question="Will you supply the logo, written copy, and images, or should content preparation be included?",
-                why_it_matters="Clarifies brand asset and copy ownership upfront.",
+                question="Will you supply the logo, product photos, and written copy, or should content preparation be scoped?",
+                why_it_matters="Clarifies brand asset readiness and copy ownership.",
                 priority="medium",
             )
         )
@@ -382,8 +436,8 @@ def build_fast_questions_and_deliverables(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="constraints",
-                question="Do you have a preferred platform, hosting setup, or third-party integrations?",
-                why_it_matters="Prevents technical stack mismatches later.",
+                question=f"Do you have preferred platforms, hosting accounts, or third-party integrations for this {topic_label}?",
+                why_it_matters="Prevents platform compatibility mismatches later.",
                 priority="medium",
             )
         )
@@ -392,8 +446,8 @@ def build_fast_questions_and_deliverables(
             ClarificationQuestion(
                 id=f"q_{len(questions) + 1}",
                 target_area="responsibilities",
-                question="Who will manage deployment, domain DNS updates, and ongoing maintenance after launch?",
-                why_it_matters="Separates launch tasks from ongoing support responsibilities.",
+                question="Who will manage domain DNS updates, hosting billing, and final content sign-off before launch?",
+                why_it_matters="Separates launch ownership from post-launch support.",
                 priority="low",
             )
         )
@@ -403,15 +457,15 @@ def build_fast_questions_and_deliverables(
                 ClarificationQuestion(
                     id="q_1",
                     target_area="design",
-                    question="Do you have existing brand colour codes, typography guidelines, or 1-2 visual reference sites?",
-                    why_it_matters="Locks visual design tokens before implementation begins.",
+                    question=f"Do you have brand colour codes, typography guidelines, or 1-2 reference sites for this {topic_label}?",
+                    why_it_matters="Locks visual design standards before layout sign-off.",
                     priority="medium",
                 ),
                 ClarificationQuestion(
                     id="q_2",
                     target_area="launch",
-                    question="Who will provide domain DNS access and final sign-off credentials before staging launch?",
-                    why_it_matters="Prevents launch-day handover delays.",
+                    question="Who will provide staging feedback and domain sign-off before final launch?",
+                    why_it_matters="Avoids approval bottlenecks at launch.",
                     priority="low",
                 ),
             ]
@@ -427,48 +481,66 @@ def build_fast_questions_and_deliverables(
         title: str,
         description: str,
         category: str,
+        *,
+        req_evidence: list[EvidenceQuote] | None = None,
     ) -> None:
         key = " ".join(title.split()).lower()
         if not title or key in seen_titles:
             return
         seen_titles.add(key)
         prev = prev_by_title.get(key)
+        has_ev = bool(req_evidence)
+        is_confirmed = bool(prev.client_confirmed) if prev else has_ev
+        evidence = list(prev.client_evidence) if (prev and prev.client_evidence) else list(req_evidence or [])
         deliverables.append(
             DeliverableItem(
                 id=prev.id if prev else f"deliv_{len(deliverables) + 1}",
                 title=title,
                 description=description,
                 category=category,
-                client_confirmed=bool(prev.client_confirmed) if prev else False,
+                client_confirmed=is_confirmed,
                 freelancer_completed=bool(prev.freelancer_completed) if prev else False,
-                origin="client_confirmed" if (prev and prev.client_confirmed) else "ai_suggested",
-                client_evidence=list(prev.client_evidence) if (prev and prev.client_evidence) else [],
+                origin="client_confirmed" if is_confirmed else "ai_suggested",
+                client_evidence=evidence,
             )
         )
 
-    for req in [r for r in requirements if r.status == "confirmed" and r.evidence][:4]:
-        _add_deliv(req.title, req.description, req.category)
-
-    if len(deliverables) < 3:
+    for req in [r for r in requirements if r.status == "confirmed" and r.evidence and r.category in {"features", "pages", "integrations", "design", "content"}][:5]:
         _add_deliv(
-            "Information Architecture & Navigation",
-            "Define core page structure, menu hierarchy, and visitor conversion flow.",
-            "pages",
+            req.title,
+            f"Verify client requirement & acceptance details: {req.description.rstrip('.')}.",
+            req.category,
+            req_evidence=req.evidence,
         )
+
+    if not has_content:
         _add_deliv(
-            "Visual Design Direction & Core UI",
-            "Establish layout system, colour palette, typography, and component styles.",
+            "Confirm Client Copy, Logo & Media Assets",
+            "Verify whether client-supplied branding, images, and text copy are ready for use.",
+            "content",
+        )
+    if not has_budget:
+        _add_deliv(
+            "Confirm Budget Range & Payment Schedule",
+            "Verify client approval on total budget limits and milestone billing structure.",
+            "budget",
+        )
+    if not has_timeline:
+        _add_deliv(
+            "Confirm Target Launch Date & Review Windows",
+            "Verify client deadline expectations and feedback turnaround times.",
+            "timeline",
+        )
+    if vague_words:
+        vague_term = vague_words[0].term
+        _add_deliv(
+            "Confirm Visual Style & Design References",
+            f"Verify concrete reference links with client to clarify '{vague_term}'.",
             "design",
         )
-
     _add_deliv(
-        "Responsive Cross-Device Layout",
-        "Verify layout adaptability across desktop, tablet, and mobile viewports.",
-        "qa",
-    )
-    _add_deliv(
-        "Pre-Launch QA & Handover Check",
-        "Validate forms, broken links, metadata, and production launch readiness.",
+        "Confirm Mobile & Accessibility Acceptance Criteria",
+        "Verify client requirements for mobile/desktop responsiveness and final sign-off.",
         "launch",
     )
 
@@ -863,6 +935,7 @@ def build_instant_intake_snapshot(
     return {
         "project_id": project_id,
         "project_title": clean_title,
+        "is_instant_partial": True,
         "analysis_version": analysis_version,
         "model_used": model_used,
         "message_history": [m.model_dump(mode="json") for m in full_history],

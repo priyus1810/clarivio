@@ -449,6 +449,7 @@ class DesignConcept(BaseModel):
     image_path: str | None = None
     image_url: str | None = None
     thumbnail_url: str | None = None
+    image_data_url: str | None = None
     image_mime_type: str | None = None
     image_generator_model: str | None = None
     image_error: str | None = None
@@ -568,6 +569,7 @@ class ProjectBriefReport(BaseModel):
 
     project_id: str = Field(..., min_length=1)
     report_version: int = Field(..., ge=1)
+    project_title: str | None = None
     generated_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -643,6 +645,7 @@ class AnalyzeProjectRequest(BaseModel):
     generate_images: bool = True
     force_refresh: bool = False
     provider_overrides: dict[str, str] | None = None
+    ai_preferences: dict[str, Any] | None = None
 
     @field_validator("project_id", "new_message")
     @classmethod
@@ -670,6 +673,7 @@ class ShowMoreDesignsRequest(BaseModel):
     message_history: list[ClientMessage] = Field(default_factory=list)
     generate_images: bool = True
     provider_overrides: dict[str, str] | None = None
+    ai_preferences: dict[str, Any] | None = None
 
 
 class ShowMoreDesignsResponse(BaseModel):
@@ -744,6 +748,13 @@ class DesignConceptExportResponse(BaseModel):
     image_path: str | None = None
 
 
+class RetryDesignImageRequest(BaseModel):
+    """Optional stateless payload for retrying a single design concept image."""
+
+    provider_overrides: dict[str, str] | None = None
+    design_suite: DesignSuite | None = None
+
+
 class ProjectReportSummary(BaseModel):
     """Summary metadata for one historical analysis report version."""
 
@@ -808,6 +819,9 @@ class RefreshSectionRequest(BaseModel):
     generate_images: bool = True
     preserve_user_edits: bool = True
     provider_overrides: dict[str, str] | None = None
+    previous_analysis: ProjectAnalysisOutput | None = None
+    message_history: list[ClientMessage] = Field(default_factory=list)
+    ai_preferences: dict[str, Any] | None = None
 
 
 class ReanalyzeProjectRequest(BaseModel):
@@ -817,4 +831,7 @@ class ReanalyzeProjectRequest(BaseModel):
     generate_images: bool = True
     preserve_user_edits: bool = True
     provider_overrides: dict[str, str] | None = None
+    previous_analysis: ProjectAnalysisOutput | None = None
+    message_history: list[ClientMessage] = Field(default_factory=list)
+    ai_preferences: dict[str, Any] | None = None
 

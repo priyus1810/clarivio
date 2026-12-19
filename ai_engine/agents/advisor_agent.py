@@ -23,10 +23,11 @@ from ai_engine.schemas import (
 
 _SYSTEM_PROMPT = """You are a senior freelance project strategist.
 Rules:
-1. clarification_questions: 3-4 short, direct questions (<14 words each) strictly about
-   MISSING or UNCLEAR details relevant to THIS project.
+1. clarification_questions: 4-6 specific, direct questions (<18 words each) tailored strictly to
+   THIS client's project message, unclear terms, and missing requirements.
+   - Reference the client's actual stated domain, features, integrations, or vague phrases (never return generic repeated questions across different projects).
    - NEVER ask a question whose answer is already stated in the client's message.
-   - Keep why_it_matters ultra-brief (<6 words) and link matching requirement IDs or [].
+   - Keep why_it_matters concise (<10 words) and specific to why this client needs to answer it. Link matching requirement IDs or [].
 2. freelancer_suggestions: 2-3 crisp, project-specific practical recommendations.
    - Keep recommendation (<12 words) and rationale (<6 words) concise; never invent client confirmations.
 
@@ -63,6 +64,7 @@ class _LLMAdvisorDraft(BaseModel):
 class _LLMLiveQuestionDraft(BaseModel):
     target_area: str
     question: str
+    why_it_matters: str = "Clarifies specific project requirements and delivery scope."
     priority: PriorityLevel
 
 
@@ -226,8 +228,11 @@ class AdvisorAgent:
 
         if self.model_client.is_live_ollama_client():
             live_system = (
-                "Write 3 short clarification questions (<13 words each) strictly about missing or unclear project details. "
-                "Never ask questions already answered in client message. Compact JSON only."
+                "Write 4-6 specific clarification questions (<18 words each) tailored directly to THIS client's "
+                "stated features, vague phrases, and missing project details. "
+                "Reference concrete topics from the client message (e.g., exact workflows, booking, catalog, payments, inventory, integrations, content, constraints, or missing budget/timeline) instead of repeating canned generic questions. "
+                "Include a brief project-specific why_it_matters (<10 words) for each question. "
+                "Never ask questions already answered in the client message. Compact JSON only."
             )
             live_draft = self.model_client.generate_structured(
                 system_prompt=live_system,
@@ -235,7 +240,7 @@ class AdvisorAgent:
                 response_model=_LLMLiveAdvisorDraft,
                 temperature=self.model_client.config.advisor_temperature,
                 think=think,
-                num_predict=450,
+                num_predict=850,
             )
             derived_tips = [
                 _LLMSuggestionDraft(
@@ -250,7 +255,7 @@ class AdvisorAgent:
                     _LLMQuestionDraft(
                         target_area=q.target_area,
                         question=q.question,
-                        why_it_matters="Clarifies project scope and delivery expectations.",
+                        why_it_matters=(q.why_it_matters or "").strip() or "Clarifies project scope and delivery expectations.",
                         priority=q.priority,
                         linked_requirement_ids=[],
                     )

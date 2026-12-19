@@ -29,14 +29,15 @@ from ai_engine.schemas import (
     find_quote_message_id,
 )
 
-_SYSTEM_PROMPT = """You are a senior freelance delivery manager creating a crisp deliverables checklist.
+_SYSTEM_PROMPT = """You are a client-requirement analyst creating a Client Requirement Verification Checklist.
 
 Rules:
-1. Include 4-6 concrete deliverables combining:
-   - Concrete deliverables explicitly requested by the client (e.g., booking form, payment gateway, photo gallery, menu page) with client_confirmed: true and 1 exact short quote in client_evidence.
-   - Essential supporting deliverables such as responsive layout or pre-launch QA with client_confirmed: false and client_evidence: [].
-2. NEVER mark vague cosmetic phrasing like "modern website", "professional design", or "attractive site" as client_confirmed: true.
-3. Keep title concise (3-5 words), description ultra-short (<8 words), and category in: pages, features, design, integrations, content, qa, launch.
+1. Generate 5-7 client-requirement verification checklist items based on what must be confirmed and checked for THIS client's project:
+   - Concrete features, pages, workflows, or integrations explicitly requested by the client (client_confirmed: true with 1 exact short verbatim quote in client_evidence).
+   - Unconfirmed or missing client-side approvals/prerequisites directly relevant to THIS client's project such as exact brand assets, copy readiness, third-party accounts, budget/timeline confirmation, or sign-off criteria (client_confirmed: false, client_evidence: []).
+2. Write every item as a client requirement to verify/confirm (NOT generic freelancer coding chores or dev-only QA tasks).
+3. NEVER mark vague cosmetic phrasing like "modern website", "professional design", or "attractive site" as client_confirmed: true.
+4. Keep title concise (3-6 words), description clear and client-focused (<12 words, verifying what the client needs), and category in: pages, features, design, integrations, content, constraints, timeline, budget, launch.
 Return valid JSON matching the schema."""
 
 
@@ -54,6 +55,7 @@ class _LLMDeliverablesBatchDraft(BaseModel):
 
 class _LLMLiveDeliverableDraft(BaseModel):
     title: str
+    description: str = ""
     category: str
     quote: str
 
@@ -162,8 +164,8 @@ def _format_deliverables_prompt(
         if confirmed:
             parts.append("Confirmed client requirements:\n" + "\n".join(confirmed))
     parts.append(
-        "Create a clear deliverables checklist separating client_confirmed deliverables "
-        "(with verbatim quotes) from AI-suggested supporting deliverables."
+        "Create a clear client-requirement deliverables checklist separating client_confirmed "
+        "requirements (with verbatim quotes) from unconfirmed client prerequisites to check."
     )
     return "\n\n".join(parts)
 
@@ -272,9 +274,10 @@ class DeliverablesAgent:
 
         if self.model_client.is_live_ollama_client():
             live_system = (
-                "Generate 4-6 concise project deliverables based ONLY on confirmed features/scope plus essential QA/launch tasks. "
-                "Do NOT create confirmed deliverables for vague style/budget/urgency words (e.g. 'tiny budget', 'modern look'). "
-                "For each item return short title (2-6 words), category, and exact verbatim client quote if requested directly (or '' if standard best practice). Compact JSON only."
+                "Generate 5-7 client-requirement verification checklist items tailored strictly to THIS client's message. "
+                "Write every item as a requirement check for the client (e.g., verifying requested pages, features, payment/booking flows, client-supplied content/logo, approval criteria, budget/timeline sign-off) — NOT freelancer developer chores. "
+                "Do NOT mark vague style/budget/urgency words (e.g. 'tiny budget', 'modern look') as client_confirmed. "
+                "For each item return concise title (3-6 words), description (short <12-word client requirement verification check), category, and exact verbatim client quote if explicitly stated (or '' if an unconfirmed client prerequisite to check). Compact JSON only."
             )
             confirmed_titles = (
                 [
@@ -285,15 +288,29 @@ class DeliverablesAgent:
                 if extraction is not None
                 else []
             )
-            msg_snippet = normalized_messages[-1].text.strip()[:500]
+            unclear_titles = (
+                [
+                    f"- {req.title} ({req.status}): {req.description[:80]}"
+                    for req in extraction.requirements
+                    if req.status in {"unclear", "missing"}
+                ][:6]
+                if extraction is not None
+                else []
+            )
+            msg_snippet = normalized_messages[-1].text.strip()[:700]
             live_prompt = (
                 f"[{normalized_messages[-1].message_id}] {msg_snippet}\n"
                 + (
-                    "Confirmed:\n" + "\n".join(confirmed_titles) + "\n"
+                    "Confirmed client requirements:\n" + "\n".join(confirmed_titles) + "\n"
                     if confirmed_titles
                     else ""
                 )
-                + "Return deliverables items JSON."
+                + (
+                    "Unclear or missing client details to verify:\n" + "\n".join(unclear_titles) + "\n"
+                    if unclear_titles
+                    else ""
+                )
+                + "Return client requirement checklist items JSON."
             )
             live_draft = self.model_client.generate_structured(
                 system_prompt=live_system,
@@ -301,7 +318,7 @@ class DeliverablesAgent:
                 response_model=_LLMLiveDeliverablesDraft,
                 temperature=self.model_client.config.factual_temperature,
                 think=think,
-                num_predict=450,
+                num_predict=750,
             )
             fallback_mid = normalized_messages[-1].message_id
             confirmed_req_quotes: list[tuple[set[str], EvidenceQuote]] = []
@@ -349,10 +366,13 @@ class DeliverablesAgent:
                             LLMQuoteDraft(message_id=best_ev.message_id, quote=best_ev.quote)
                         ]
 
+                item_desc = (getattr(item, "description", "") or "").strip()
+                if not item_desc:
+                    item_desc = f"Verify client requirement and acceptance criteria for {item.title.strip().lower()}."
                 draft_list.append(
                     _LLMDeliverableDraft(
                         title=item.title,
-                        description=f"Implement and verify {item.title.strip().lower()} for launch.",
+                        description=item_desc,
                         category=item.category,
                         client_confirmed=bool(matched_ev),
                         client_evidence=matched_ev,

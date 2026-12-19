@@ -358,25 +358,70 @@ def _finalize_requirements(
                 )
             )
 
-    if not any(r.category == "features" and r.status == "confirmed" for r in finalized):
-        for fmatch in _FEATURE_UNIT_RE.finditer(combined_text):
-            q_feat = fmatch.group(0).strip()
-            mid = find_quote_message_id(q_feat, client_msgs)
-            if not mid:
-                continue
-            feat_title = q_feat[:1].upper() + q_feat[1:]
-            key = " ".join(feat_title.lower().split())
-            if key in seen_titles:
-                continue
-            seen_titles.add(key)
+    for fmatch in _FEATURE_UNIT_RE.finditer(combined_text):
+        q_feat = fmatch.group(0).strip()
+        mid = find_quote_message_id(q_feat, client_msgs)
+        if not mid:
+            continue
+        feat_words = {
+            w.lower()
+            for w in re.findall(r"[a-zA-Z0-9-]+", q_feat)
+            if len(w) >= 3 and w.lower() not in {"their", "and", "the", "for", "with"}
+        }
+        already_captured = any(
+            r.status == "confirmed"
+            and feat_words
+            and feat_words.issubset(
+                set(
+                    re.findall(
+                        r"[a-zA-Z0-9-]+",
+                        f"{r.title} {' '.join(ev.quote for ev in r.evidence)}".lower(),
+                    )
+                )
+            )
+            for r in finalized
+        )
+        if already_captured:
+            continue
+        feat_title = q_feat[:1].upper() + q_feat[1:]
+        key = " ".join(feat_title.lower().split())
+        if key in seen_titles:
+            continue
+        seen_titles.add(key)
+        finalized.append(
+            RequirementItem(
+                id=f"req_{len(finalized) + 1}",
+                category="features",
+                title=feat_title,
+                description=f"Explicitly requested in client message: {q_feat}.",
+                status="confirmed",
+                evidence=[EvidenceQuote(message_id=mid, quote=q_feat)],
+            )
+        )
+
+    # Guarantee all 5 standard project pillars appear as missing when unmentioned
+    missing_pillar_defaults = [
+        ("budget", "Project Budget", "Not specified in client message."),
+        ("timeline", "Target Timeline", "Not specified in client message."),
+        ("constraints", "Technical Constraints", "Not specified in client message."),
+        ("content", "Content & Brand Assets", "Not specified in client message."),
+        ("responsibilities", "Client & Freelancer Roles", "Not specified in client message."),
+    ]
+    for pillar_cat, pillar_title, pillar_desc in missing_pillar_defaults:
+        has_pillar = any(
+            r.category == pillar_cat and r.status in {"confirmed", "unclear", "missing"}
+            for r in finalized
+        )
+        if not has_pillar:
+            seen_titles.add(pillar_title.lower())
             finalized.append(
                 RequirementItem(
                     id=f"req_{len(finalized) + 1}",
-                    category="features",
-                    title=feat_title,
-                    description=f"Explicitly requested in client message: {q_feat}.",
-                    status="confirmed",
-                    evidence=[EvidenceQuote(message_id=mid, quote=q_feat)],
+                    category=pillar_cat,
+                    title=pillar_title,
+                    description=pillar_desc,
+                    status="missing",
+                    evidence=[],
                 )
             )
 
@@ -644,10 +689,10 @@ class RequirementExtractor:
         if self.model_client.is_live_ollama_client():
             live_system = (
                 "Extract atomic client requirements as compact JSON.\n"
-                "- 'confirmed': Extract ONE item per specific feature, page, platform, tool, integration, constraint, budget, timeline, or role EXPLICITLY stated (never group features under generic titles like 'Core Website Features'). Copy exact substring(s) in quotes.\n"
-                "- 'unclear': Subjective or unquantified phrasing (e.g. 'modern', 'professional', 'asap', 'tiny budget') with substring in quotes.\n"
-                "- 'missing': Unmentioned areas (budget, timeline, constraints, content, responsibilities) NOT stated, with quotes: [].\n"
-                "category MUST be in: features, design, budget, timeline, constraints, content, responsibilities. summary: 2 short factual sentences."
+                "- 'confirmed': Extract ONE separate item for EACH distinct feature, workflow, page, user action, integration, constraint, budget, timeline, or role EXPLICITLY stated (e.g. 'Find Doctors', 'Appointment Booking', 'Manage Schedules' as separate items — never merge distinct workflows). Copy exact verbatim substring(s) in quotes.\n"
+                "- 'unclear': Subjective or unquantified phrasing (e.g. 'modern', 'professional', 'asap', 'tiny budget') with verbatim substring in quotes.\n"
+                "- 'missing': Include missing entries for EACH unmentioned area among budget, timeline, constraints, content, responsibilities with quotes: [].\n"
+                "category MUST be in: features, design, budget, timeline, constraints, content, responsibilities. summary: 2 short plain-English sentences paraphrasing goals and open gaps (never copy input verbatim)."
             )
             live_prompt = (
                 f"{format_messages_block(normalized_messages)}\n\n"

@@ -491,6 +491,7 @@ export function VisualResourcePage({
   const [isLoadingMore, setIsLoadingMore] = useState(false)
   const [retryingId, setRetryingId] = useState(null)
   const [retryBustById, setRetryBustById] = useState({})
+  const [failedImageUrls, setFailedImageUrls] = useState({})
   const [actionBusyId, setActionBusyId] = useState(null)
   const [actionError, setActionError] = useState('')
   const [isEditingModal, setIsEditingModal] = useState(false)
@@ -567,7 +568,16 @@ export function VisualResourcePage({
     setActionError('')
     setRetryingId(conceptId)
     try {
-      await onRetryDesignImage(project, conceptId)
+      const updated = await onRetryDesignImage(project, conceptId)
+      const retriedCard = (updated?.visualResources?.moodboards || []).find(
+        (m) => (m.conceptId || m.id) === conceptId
+      )
+      setFailedImageUrls((prev) => {
+        const next = { ...prev }
+        if (retriedCard?.imageUrl) delete next[retriedCard.imageUrl]
+        if (retriedCard?.thumbnailUrl) delete next[retriedCard.thumbnailUrl]
+        return next
+      })
       setRetryBustById((prev) => ({ ...prev, [conceptId]: Date.now() }))
     } catch (err) {
       setActionError(err?.message || 'Unable to retry image generation right now.')
@@ -671,8 +681,21 @@ export function VisualResourcePage({
     (jobProgress.status === 'queued' || jobProgress.status === 'running')
 
   const resolveDisplayImageUrl = (item, useThumb = false) => {
-    const rawUrl = useThumb ? item?.thumbnailUrl || item?.imageUrl : item?.imageUrl
+    let rawUrl =
+      item?.imageDataUrl ||
+      (useThumb ? item?.thumbnailUrl || item?.imageUrl : item?.imageUrl)
     if (!rawUrl) return ''
+    if (rawUrl.startsWith('data:')) {
+      return rawUrl
+    }
+    if (
+      item?.templateKey &&
+      rawUrl.includes('/designs/') &&
+      rawUrl.endsWith('/image') &&
+      !rawUrl.includes('template_key=')
+    ) {
+      rawUrl = `${rawUrl}?template_key=${encodeURIComponent(item.templateKey)}`
+    }
     const conceptId = item.conceptId || item.id
     const bust = conceptId ? retryBustById[conceptId] : null
     if (bust) {
@@ -789,6 +812,7 @@ export function VisualResourcePage({
                     const isBusy = actionBusyId === conceptId
                     const isRetrying = retryingId === conceptId
                     const imageSrc = resolveDisplayImageUrl(item, true)
+                    const showImg = Boolean(imageSrc && !failedImageUrls[imageSrc])
                     const swatchList = [
                       item.colorPalette?.primary_hex,
                       item.colorPalette?.secondary_hex,
@@ -800,7 +824,7 @@ export function VisualResourcePage({
                         key={conceptId}
                         className="flex flex-col overflow-hidden rounded-2xl border border-line bg-cream-elevated transition-colors hover:border-burgundy-border"
                       >
-                        {imageSrc ? (
+                        {showImg ? (
                           <button
                             type="button"
                             onClick={() => openPreview(item)}
@@ -812,6 +836,12 @@ export function VisualResourcePage({
                               alt={item.title || 'Design preview'}
                               loading="lazy"
                               decoding="async"
+                              onError={() =>
+                                setFailedImageUrls((prev) => ({
+                                  ...prev,
+                                  [imageSrc]: true,
+                                }))
+                              }
                               className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                             />
                             <span className="absolute top-2.5 left-2.5 rounded-full bg-offwhite/92 px-2.5 py-0.5 text-[10px] font-semibold text-ink shadow-sm backdrop-blur-xs">
@@ -950,16 +980,19 @@ export function VisualResourcePage({
                                 </button>
                               )}
 
-                              {onRetryDesignImage && item.conceptId && item.aiImageState === 'failed' && (
-                                <button
-                                  type="button"
-                                  disabled={isRetrying}
-                                  onClick={() => handleRetryImage(item.conceptId)}
-                                  className="rounded-full border border-line-strong bg-offwhite px-2.5 py-1 text-[11px] font-medium text-ink-muted hover:border-burgundy-border hover:text-burgundy disabled:opacity-55"
-                                >
-                                  {isRetrying ? 'Retrying...' : 'Retry Image'}
-                                </button>
-                              )}
+                              {onRetryDesignImage &&
+                                item.conceptId &&
+                                (item.aiImageState === 'failed' ||
+                                  (!showImg && item.imageStatus !== 'pending')) && (
+                                  <button
+                                    type="button"
+                                    disabled={isRetrying}
+                                    onClick={() => handleRetryImage(item.conceptId)}
+                                    className="rounded-full border border-line-strong bg-offwhite px-2.5 py-1 text-[11px] font-medium text-ink-muted hover:border-burgundy-border hover:text-burgundy disabled:opacity-55"
+                                  >
+                                    {isRetrying ? 'Retrying...' : 'Retry Image'}
+                                  </button>
+                                )}
                             </div>
 
                             {item.prompt && (
@@ -1013,9 +1046,11 @@ export function VisualResourcePage({
                                 {item.title}
                               </h3>
                             )}
-                            <p className="mt-1 text-xs leading-relaxed text-ink-muted sm:text-sm">
-                              {item.notes || item.description || String(item)}
-                            </p>
+                            {(item.notes || item.description || (typeof item === 'string' ? item : '')) && (
+                              <p className="mt-1 text-xs leading-relaxed text-ink-muted sm:text-sm">
+                                {item.notes || item.description || (typeof item === 'string' ? item : '')}
+                              </p>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1243,7 +1278,9 @@ export function VisualResourcePage({
               </div>
             </div>
 
-            {previewMode === 'mockup' || !resolveDisplayImageUrl(previewItem) ? (
+            {previewMode === 'mockup' ||
+            !resolveDisplayImageUrl(previewItem) ||
+            failedImageUrls[resolveDisplayImageUrl(previewItem)] ? (
               <div className="bg-champagne/35 p-4 sm:p-6">
                 <WebsiteMockupPreview item={previewItem} />
               </div>
@@ -1252,6 +1289,12 @@ export function VisualResourcePage({
                 <img
                   src={resolveDisplayImageUrl(previewItem)}
                   alt={previewItem.title || 'Visual preview'}
+                  onError={() => {
+                    const url = resolveDisplayImageUrl(previewItem)
+                    if (url) {
+                      setFailedImageUrls((prev) => ({ ...prev, [url]: true }))
+                    }
+                  }}
                   className="mx-auto max-h-[48dvh] w-full rounded-xl border border-line object-contain"
                 />
               </div>

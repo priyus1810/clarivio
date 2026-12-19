@@ -28,26 +28,26 @@ if errorlevel 1 (
     echo [1/3] Ollama AI service already running.
 )
 
-REM 2. Build latest Frontend bundle into dist/
+REM 2. Build latest Frontend bundle into frontend\dist\
 where npm >nul 2>nul
 if not errorlevel 1 (
     echo [2/3] Building frontend into single server bundle...
-    call npm run build
+    call npm --prefix frontend run build
     if errorlevel 1 (
-        if not exist "dist\index.html" (
-            echo [ERROR] Frontend build failed and no dist\index.html exists.
+        if not exist "frontend\dist\index.html" (
+            echo [ERROR] Frontend build failed and no frontend\dist\index.html exists.
             pause
             exit /b 1
         )
-        echo [WARN] Frontend build reported an issue; using existing dist\ build.
+        echo [WARN] Frontend build reported an issue; using existing frontend\dist\ build.
     )
 ) else (
-    if not exist "dist\index.html" (
-        echo [ERROR] npm not found and dist\index.html does not exist.
+    if not exist "frontend\dist\index.html" (
+        echo [ERROR] npm not found and frontend\dist\index.html does not exist.
         pause
         exit /b 1
     )
-    echo [2/3] Using existing frontend bundle in dist\.
+    echo [2/3] Using existing frontend bundle in frontend\dist\.
 )
 
 REM 3. Check if unified server is already running on 127.0.0.1:8000

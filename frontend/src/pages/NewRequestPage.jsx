@@ -1,5 +1,6 @@
+import { useState } from 'react'
 import { SectionRefreshControl } from '../components/common/SectionRefreshControl'
-import { CheckIcon, PaperclipIcon, RefreshIcon } from '../components/icons/Icons'
+import { CheckIcon, PaperclipIcon, PlusIcon, RefreshIcon } from '../components/icons/Icons'
 import { WorkflowFooter } from '../components/layout/WorkflowFooter'
 
 function EmptyState({ message }) {
@@ -54,8 +55,13 @@ function renderItemText(item) {
 
 export function NewRequestPage({
   project,
+  isOpenedFromHistory = false,
+  isAddRequestOpen = false,
+  onToggleAddRequest,
+  isAddingFollowUp = false,
+  followUpError = '',
+  onSubmitFollowUpRequest,
   isAnalyzing = false,
-  jobProgress = null,
   analysisError = '',
   isReanalyzingProject = false,
   reanalyzeError = '',
@@ -67,6 +73,8 @@ export function NewRequestPage({
   onNext,
   onGoToDashboard,
 }) {
+  const [followUpText, setFollowUpText] = useState('')
+  const [localFollowUpError, setLocalFollowUpError] = useState('')
   if (!project) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center py-12">
@@ -99,10 +107,34 @@ export function NewRequestPage({
   const unclear = analysis.unclearInformation || []
   const missing = analysis.missingInformation || []
   const comparison = project.aiMeta?.comparison
-  const isRefining =
-    (jobProgress?.status === 'queued' || jobProgress?.status === 'running') &&
-    Array.isArray(jobProgress?.pendingPages) &&
-    jobProgress.pendingPages.length > 0
+  const combinedError = localFollowUpError || followUpError
+
+  const handleFollowUpSubmit = async (event) => {
+    if (event) event.preventDefault()
+    const trimmed = followUpText.trim()
+    if (!trimmed) {
+      setLocalFollowUpError('Please paste the new client request before submitting.')
+      return
+    }
+    setLocalFollowUpError('')
+    try {
+      await onSubmitFollowUpRequest?.(trimmed)
+      setFollowUpText('')
+    } catch (err) {
+      setLocalFollowUpError(
+        err?.message || 'Unable to re-analyse project with the new request.'
+      )
+    }
+  }
+
+  const handleFollowUpKeyDown = (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      if (!isAddingFollowUp) {
+        void handleFollowUpSubmit()
+      }
+    }
+  }
 
   return (
     <div className="flex flex-1 flex-col">
@@ -116,18 +148,45 @@ export function NewRequestPage({
           </h1>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
-          {isRefining && (
-            <span
-              role="status"
-              className="rounded-full border border-burgundy-border bg-burgundy-soft px-3.5 py-1 text-xs font-medium text-burgundy"
+          {isOpenedFromHistory && onSubmitFollowUpRequest && (
+            <div
+              role="tablist"
+              aria-label="Workspace intake views"
+              className="inline-flex items-center rounded-full border border-line-strong bg-offwhite p-1"
             >
-              Refining downstream details...
-            </span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isAddRequestOpen}
+                onClick={() => onToggleAddRequest?.(false)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  !isAddRequestOpen
+                    ? 'bg-burgundy text-burgundy-contrast'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                Request Overview
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={Boolean(isAddRequestOpen)}
+                onClick={() => onToggleAddRequest?.(!isAddRequestOpen)}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  isAddRequestOpen
+                    ? 'bg-burgundy text-burgundy-contrast'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+                <span>Add Request</span>
+              </button>
+            </div>
           )}
           {onReanalyzeProject && (
             <button
               type="button"
-              disabled={isReanalyzingProject || isAnalyzing}
+              disabled={isReanalyzingProject || isAnalyzing || isAddingFollowUp}
               onClick={onReanalyzeProject}
               className="inline-flex items-center gap-2 rounded-full border border-burgundy-border bg-burgundy-soft px-4 py-2 text-xs font-medium text-burgundy transition-colors hover:bg-burgundy hover:text-burgundy-contrast disabled:cursor-not-allowed disabled:opacity-55"
             >
@@ -143,6 +202,75 @@ export function NewRequestPage({
           )}
         </div>
       </header>
+
+      {isOpenedFromHistory && isAddRequestOpen && onSubmitFollowUpRequest && (
+        <section
+          aria-label="Add new client request chatbox"
+          className="mb-6 rounded-2xl border border-burgundy-border bg-offwhite p-5 shadow-[0_10px_28px_rgba(109,31,53,0.08)] sm:p-6"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3">
+            <div>
+              <h2 className="font-serif text-lg font-medium text-ink">
+                Add New Client Request
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                Paste a new request from your client. Clarivio will re-analyse the
+                entire project combining previous message(s) and this new request.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onToggleAddRequest?.(false)}
+              className="rounded-full border border-line-strong px-3 py-1 text-xs font-medium text-ink-muted transition-colors hover:bg-champagne hover:text-ink"
+            >
+              Close
+            </button>
+          </div>
+
+          <form onSubmit={handleFollowUpSubmit} className="mt-4 space-y-3">
+            <label htmlFor="add-followup-request-input" className="sr-only">
+              Paste newly added client request
+            </label>
+            <textarea
+              id="add-followup-request-input"
+              rows={3}
+              value={followUpText}
+              onChange={(e) => {
+                setFollowUpText(e.target.value)
+                if (localFollowUpError) setLocalFollowUpError('')
+              }}
+              onKeyDown={handleFollowUpKeyDown}
+              disabled={isAddingFollowUp}
+              placeholder="Paste the client's new follow-up request or added requirements here..."
+              className="w-full resize-y rounded-xl border border-line-strong bg-cream-elevated px-4 py-3 text-sm leading-relaxed text-ink placeholder:text-ink-subtle focus:border-burgundy focus:outline-none disabled:opacity-60"
+            />
+
+            {combinedError && (
+              <p
+                role="alert"
+                className="rounded-xl border border-burgundy-border bg-burgundy-soft px-3.5 py-2 text-xs text-burgundy"
+              >
+                {combinedError}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-ink-subtle">
+                Enter to submit · Shift + Enter for new line
+              </span>
+              <button
+                type="submit"
+                disabled={isAddingFollowUp || isReanalyzingProject}
+                className="rounded-full bg-burgundy px-5 py-2 text-xs font-medium text-burgundy-contrast transition-colors hover:bg-burgundy-hover disabled:cursor-not-allowed disabled:opacity-55 sm:text-sm"
+              >
+                {isAddingFollowUp
+                  ? 'Re-analysing Project...'
+                  : 'Re-analyse Entire Project'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {reanalyzeError && (
         <div

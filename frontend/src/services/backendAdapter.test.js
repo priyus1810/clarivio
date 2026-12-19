@@ -639,14 +639,14 @@ test('clarivioSettingsApi sends authenticated preferences and masked integration
       ai: { responseStyle: 'Creative', creativityLevel: 0.6 },
       appearance: { themeMode: 'system', accentColor: '#1f3a5f' },
     })
-    await clarivioSettingsApi.connectIntegration('usr_1', 'huggingface', 'hf_test_key_1234')
+    await clarivioSettingsApi.connectIntegration('usr_1', 'nvidia', 'nvapi_test_key_1234')
     await clarivioSettingsApi.clearTemporaryFiles('usr_1')
 
     assert.equal(calls.length, 3)
     assert.equal(calls[0].url, '/api/users/usr_1/preferences')
     assert.equal(calls[0].method, 'PUT')
     assert.equal(calls[0].body.appearance.themeMode, 'system')
-    assert.equal(calls[1].url, '/api/users/usr_1/integrations/huggingface/connect')
+    assert.equal(calls[1].url, '/api/users/usr_1/integrations/nvidia/connect')
     assert.equal(calls[2].url, '/api/users/usr_1/storage/clear-temp')
   } finally {
     globalThis.fetch = origFetch
@@ -814,6 +814,458 @@ test('clarivioBackendAdapters.auth persists bearer token, attaches header on req
     await clarivioBackendAdapters.auth.logout()
     assert.equal(calls[2].headers.Authorization, 'Bearer clv_ses-123.secret.sig')
     assert.equal(storage.has('clarivio_session_token'), false)
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWindow
+  }
+})
+
+test('clarivioBackendAdapters.aiAgent.sendFollowUp forwards prior message_history and projects.remove deletes cleanly', async () => {
+  const calls = []
+  const origFetch = globalThis.fetch
+  const origWindow = globalThis.window
+  globalThis.window = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  }
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({
+      url: String(url),
+      method: init.method || 'GET',
+      body: init.body ? JSON.parse(init.body) : null,
+    })
+    if (String(url).endsWith('/api/jobs/analyze')) {
+      return new Response(
+        JSON.stringify({
+          job_id: 'job_followup_1',
+          status: 'completed',
+          result: {
+            ...SAMPLE_BACKEND_OUTPUT,
+            analysis_version: 3,
+            message_history: [
+              { message_id: 'msg_1', sender: 'client', text: 'First client message.' },
+              { message_id: 'msg_2', sender: 'client', text: 'Added dark mode requirement.' },
+            ],
+          },
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response(JSON.stringify({ status: 'deleted', project_id: 'proj_test_1' }), {
+      status: 200,
+    })
+  }
+
+  try {
+    const project = {
+      projectId: 'proj_test_1',
+      userId: 'usr_1',
+      projectTitle: 'Studio Portfolio',
+      originalClientMessage: 'First client message.',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    }
+    const updated = await clarivioBackendAdapters.aiAgent.sendFollowUp(
+      project,
+      'Added dark mode requirement.'
+    )
+    assert.equal(updated.versionNumber, 3)
+    assert.equal(calls[0].url, '/api/jobs/analyze')
+    assert.equal(calls[0].body.new_message, 'Added dark mode requirement.')
+    assert.equal(calls[0].body.message_history[0].text, 'First client message.')
+
+    const delRes = await clarivioBackendAdapters.projects.remove('usr_1', 'proj_test_1')
+    assert.equal(delRes.status, 'deleted')
+    assert.equal(calls[1].method, 'DELETE')
+    assert.equal(calls[1].url, '/api/users/usr_1/projects/proj_test_1')
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWindow
+  }
+})
+
+test('clarivioBackendAdapters.auth preserves credentialToken across logout and forwards on login until account deletion', async () => {
+  const calls = []
+  const sessionStore = new Map()
+  const localStore = new Map()
+  const origFetch = globalThis.fetch
+  const origWindow = globalThis.window
+  const makeStorage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  })
+  globalThis.window = {
+    sessionStorage: makeStorage(sessionStore),
+    localStorage: makeStorage(localStore),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  }
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null
+    calls.push({ url: String(url), method: init.method || 'GET', body })
+    if (String(url).endsWith('/api/auth/signup')) {
+      return new Response(
+        JSON.stringify({
+          userId: 'usr_99',
+          fullName: 'Meera Nair',
+          username: 'meera',
+          email: 'meera@clarivio.test',
+          sessionToken: 'clv_ses-1.p.s',
+          credentialToken: 'clv_acct_1.signedpayload.sig1',
+        }),
+        { status: 200 }
+      )
+    }
+    if (String(url).endsWith('/api/auth/login')) {
+      return new Response(
+        JSON.stringify({
+          userId: 'usr_99',
+          fullName: 'Meera Nair',
+          username: 'meera',
+          email: 'meera@clarivio.test',
+          sessionToken: 'clv_ses-2.p.s',
+          credentialToken: 'clv_acct_1.signedpayload.sig1',
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+  }
+
+  try {
+    const created = await clarivioBackendAdapters.auth.signUp({
+      fullName: 'Meera Nair',
+      username: 'meera',
+      email: 'Meera@Clarivio.test',
+      password: 'Password123!',
+    })
+    assert.equal(created.userId, 'usr_99')
+    assert.equal('credentialToken' in created, false)
+    assert.equal(localStore.has('clarivio_account_tokens'), true)
+
+    await clarivioBackendAdapters.auth.logout()
+    assert.equal(sessionStore.has('clarivio_session_token'), false)
+    assert.equal(localStore.has('clarivio_account_tokens'), true)
+
+    const loggedIn = await clarivioBackendAdapters.auth.login({
+      email: 'MEERA@clarivio.test',
+      password: 'Password123!',
+    })
+    assert.equal(loggedIn.userId, 'usr_99')
+    const loginCall = calls.find((c) => c.url.endsWith('/api/auth/login'))
+    assert.equal(loginCall.body.credentialToken, 'clv_acct_1.signedpayload.sig1')
+
+    await clarivioSettingsApi.deleteAccount('usr_99', 'Password123!')
+    const remainingMap = JSON.parse(localStore.get('clarivio_account_tokens') || '{}')
+    assert.deepEqual(remainingMap, {})
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWindow
+  }
+})
+
+test('runBackgroundJob forwards saved ai_preferences, resolves client_driven text immediately, and streams images after', async () => {
+  const calls = []
+  const sessionStore = new Map()
+  const origFetch = globalThis.fetch
+  const origWindow = globalThis.window
+  const makeStorage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  })
+  globalThis.window = {
+    sessionStorage: makeStorage(sessionStore),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  }
+
+  let retryCalled = false
+  globalThis.fetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null
+    calls.push({ url: String(url), method: init.method || 'GET', body })
+
+    if (String(url).includes('/preferences')) {
+      return new Response(
+        JSON.stringify({
+          ai: { responseStyle: 'Creative', creativityLevel: 0.8 },
+        }),
+        { status: 200 }
+      )
+    }
+    if (String(url).endsWith('/api/jobs/analyze')) {
+      return new Response(
+        JSON.stringify({
+          job_id: 'job_cd_1',
+          project_id: 'proj_cd_1',
+          status: 'queued',
+          execution_mode: 'client_driven',
+          stream_images: true,
+          followup_endpoint: '/api/analyze',
+          followup_payload: {
+            project_id: 'proj_cd_1',
+            new_message: 'Property listing site',
+            generate_images: false,
+            ai_preferences: body?.ai_preferences,
+          },
+          stage_key: 'new_request',
+          ready_stages: ['new_request'],
+          partial_result: {
+            ...SAMPLE_BACKEND_OUTPUT,
+            project_id: 'proj_cd_1',
+            project_brief: null,
+          },
+        }),
+        { status: 202 }
+      )
+    }
+    if (String(url).endsWith('/api/analyze')) {
+      return new Response(
+        JSON.stringify({
+          ...SAMPLE_BACKEND_OUTPUT,
+          project_id: 'proj_cd_1',
+          design: {
+            ...SAMPLE_BACKEND_OUTPUT.design,
+            concepts: [
+              {
+                ...SAMPLE_BACKEND_OUTPUT.design.concepts[0],
+                concept_id: 'concept_1',
+                is_curated_template: true,
+                image_status: 'generated',
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      )
+    }
+    if (String(url).includes('/designs/concept_1/retry-image')) {
+      retryCalled = true
+      return new Response(
+        JSON.stringify({
+          concept: {
+            ...SAMPLE_BACKEND_OUTPUT.design.concepts[0],
+            concept_id: 'concept_1',
+            is_curated_template: false,
+            image_source: 'ai_generated',
+            image_status: 'generated',
+            image_url: '/api/projects/proj_cd_1/designs/concept_1/image?source=ai',
+          },
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response('{}', { status: 200 })
+  }
+
+  try {
+    await clarivioSettingsApi.savePreferences('usr_cd', {
+      ai: { responseStyle: 'Creative', creativityLevel: 0.8 },
+    })
+    const progressEvents = []
+    const resolved = await clarivioBackendAdapters.aiAgent.analyzeRequest(
+      {
+        projectId: 'proj_cd_1',
+        userId: 'usr_cd',
+        originalClientMessage: 'Property listing site',
+        attachments: [],
+      },
+      {
+        resolveOnStage: 'new_request',
+        onProgress: (proj, meta) => progressEvents.push({ proj, meta }),
+      }
+    )
+    assert.equal(resolved.projectId, 'proj_cd_1')
+    const jobSubmit = calls.find((c) => c.url.endsWith('/api/jobs/analyze'))
+    assert.equal(jobSubmit.body.ai_preferences.responseStyle, 'Creative')
+    assert.equal(jobSubmit.body.ai_preferences.creativityLevel, 0.8)
+
+    // Allow background image stream microtask to settle
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(retryCalled, true)
+    assert.equal(progressEvents.some((ev) => ev.meta.stageKey === 'completed'), true)
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWindow
+  }
+})
+
+test('runBackgroundJob concurrent image workers merge every concept without clobbering sibling concepts', async () => {
+  const sessionStore = new Map()
+  const origFetch = globalThis.fetch
+  const origWindow = globalThis.window
+  const makeStorage = (map) => ({
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  })
+  globalThis.window = {
+    sessionStorage: makeStorage(sessionStore),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  }
+
+  const baseConcepts = [1, 2, 3, 4, 5].map((i) => ({
+    ...SAMPLE_BACKEND_OUTPUT.design.concepts[0],
+    concept_id: `concept_${i}`,
+    name: `Concept ${i}`,
+    is_curated_template: true,
+    image_source: 'curated_template',
+    image_status: 'generated',
+  }))
+
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/api/jobs/analyze')) {
+      return new Response(
+        JSON.stringify({
+          job_id: 'job_race_1',
+          project_id: 'proj_race_1',
+          status: 'queued',
+          execution_mode: 'client_driven',
+          stream_images: true,
+          followup_endpoint: '/api/analyze',
+          followup_payload: { project_id: 'proj_race_1', generate_images: false },
+          stage_key: 'new_request',
+          ready_stages: ['new_request'],
+          partial_result: { ...SAMPLE_BACKEND_OUTPUT, project_id: 'proj_race_1' },
+        }),
+        { status: 202 }
+      )
+    }
+    if (String(url).endsWith('/api/analyze')) {
+      return new Response(
+        JSON.stringify({
+          ...SAMPLE_BACKEND_OUTPUT,
+          project_id: 'proj_race_1',
+          design: { ...SAMPLE_BACKEND_OUTPUT.design, concepts: baseConcepts },
+        }),
+        { status: 200 }
+      )
+    }
+    const m = String(url).match(/\/designs\/(concept_\d+)\/retry-image/)
+    if (m) {
+      const cid = m[1]
+      // Intentionally delay concept_2 slower than concept_1 & return a stale design_suite
+      if (cid === 'concept_2') await new Promise((r) => setTimeout(r, 25))
+      const updatedConcept = {
+        ...baseConcepts[0],
+        concept_id: cid,
+        name: `Updated ${cid}`,
+        is_curated_template: false,
+        image_source: 'ai_generated',
+        image_status: 'generated',
+        image_data_url: `data:image/png;base64,${cid}`,
+      }
+      return new Response(
+        JSON.stringify({
+          concept: updatedConcept,
+          // Stale design_suite has only this 1 concept updated while siblings are still curated_template
+          design_suite: {
+            ...SAMPLE_BACKEND_OUTPUT.design,
+            concepts: baseConcepts.map((c) => (c.concept_id === cid ? updatedConcept : c)),
+          },
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response('{}', { status: 200 })
+  }
+
+  try {
+    let latestProj = null
+    await clarivioBackendAdapters.aiAgent.analyzeRequest(
+      {
+        projectId: 'proj_race_1',
+        userId: 'usr_race',
+        originalClientMessage: 'Jewellery shop',
+        attachments: [],
+      },
+      {
+        resolveOnStage: 'new_request',
+        onProgress: (proj) => {
+          if (proj) latestProj = proj
+        },
+      }
+    )
+    await new Promise((r) => setTimeout(r, 90))
+    const moods = latestProj?.visualResources?.moodboards || []
+    assert.equal(moods.length, 5)
+    assert.equal(
+      moods.every((m) => m.isCuratedTemplate === false && m.imageSource === 'ai_generated'),
+      true
+    )
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.window = origWindow
+  }
+})
+
+test('runBackgroundJob with resolveOnStage=project_brief suppresses premature new_request echo snapshot', async () => {
+  const origFetch = globalThis.fetch
+  const origWindow = globalThis.window
+  const storageMap = new Map()
+  globalThis.window = {
+    location: { origin: 'https://clarivio.vercel.app' },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+  }
+
+  globalThis.fetch = async (url) => {
+    const urlStr = String(url)
+    if (urlStr.endsWith('/api/jobs/analyze')) {
+      return new Response(
+        JSON.stringify({
+          job_id: 'job_stable_1',
+          project_id: 'proj_test_1',
+          status: 'queued',
+          execution_mode: 'client_driven',
+          stream_images: false,
+          followup_endpoint: '/api/analyze',
+          followup_payload: { new_message: 'Need a site', project_id: 'proj_test_1' },
+          stage_key: 'new_request',
+          ready_stages: ['new_request'],
+          partial_result: {
+            project_id: 'proj_test_1',
+            project_title: 'Custom Digital Website',
+            summary: 'Custom Digital Website: Need a site',
+          },
+        }),
+        { status: 202 }
+      )
+    }
+    if (urlStr.endsWith('/api/analyze')) {
+      return new Response(JSON.stringify(SAMPLE_BACKEND_OUTPUT), { status: 200 })
+    }
+    return new Response('{}', { status: 200 })
+  }
+
+  try {
+    const emittedProjects = []
+    const resolved = await clarivioBackendAdapters.aiAgent.analyzeRequest(
+      {
+        projectId: 'proj_test_1',
+        userId: 'usr_stable',
+        originalClientMessage: 'Need a site',
+        attachments: [],
+      },
+      {
+        resolveOnStage: 'project_brief',
+        onProgress: (proj) => {
+          emittedProjects.push(proj)
+        },
+      }
+    )
+    assert.equal(emittedProjects[0], null)
+    assert.equal(emittedProjects.some((p) => p && p.projectTitle === 'Custom Digital Website'), false)
+    assert.equal(resolved.projectTitle, 'Creative Portfolio Website')
   } finally {
     globalThis.fetch = origFetch
     globalThis.window = origWindow

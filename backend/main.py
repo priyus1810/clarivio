@@ -8,6 +8,7 @@ and design-selection endpoints.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -71,7 +72,20 @@ def _is_raw_or_generic_title(title: str | None) -> bool:
     if not cleaned:
         return True
     lower = cleaned.lower()
-    if lower in {"untitled project", "project brief", "project overview", "new project"}:
+    if lower in {
+        "untitled project",
+        "project brief",
+        "project overview",
+        "new project",
+        "client website",
+        "client website project",
+        "website project",
+        "custom digital product",
+        "budget expectation",
+        "budget expectation project",
+        "timeline requirement",
+        "timeline requirement project",
+    }:
         return True
     if cleaned.endswith("...") or len(cleaned) > 64:
         return True
@@ -101,6 +115,9 @@ def _derive_clean_project_title(
     explicit_title: str | None = None,
     existing_title: str | None = None,
 ) -> str:
+    brief_title = str(
+        (formatted.get("project_brief") or {}).get("project_title") or ""
+    ).strip()[:70]
     website_type = (
         ((formatted.get("design") or {}).get("intelligence") or {}).get("website_type")
         or ""
@@ -110,24 +127,27 @@ def _derive_clean_project_title(
     ).split(":")[0].strip()
     candidate_ai = (website_type or brief_goal).strip()[:70]
 
-    for custom in (existing_title, explicit_title):
-        cleaned = (custom or "").strip()
-        if cleaned and not _is_raw_or_generic_title(cleaned):
-            return cleaned[:70]
+    explicit_cleaned = (explicit_title or "").strip()
+    if explicit_cleaned and not _is_raw_or_generic_title(explicit_cleaned):
+        return explicit_cleaned[:70]
 
     formatted_title = str(formatted.get("project_title") or "").strip()[:70]
-    if formatted_title and not _is_raw_or_generic_title(formatted_title):
-        return formatted_title
+    for ai_candidate in (brief_title, formatted_title, candidate_ai):
+        if ai_candidate and not _is_raw_or_generic_title(ai_candidate):
+            return ai_candidate
 
-    if candidate_ai and not _is_raw_or_generic_title(candidate_ai):
-        return candidate_ai
+    existing_cleaned = (existing_title or "").strip()
+    if existing_cleaned and not _is_raw_or_generic_title(existing_cleaned):
+        return existing_cleaned[:70]
 
     confirmed_titles = [
         str(req.get("title", "")).strip()
         for req in (formatted.get("requirements") or [])
-        if req.get("status") == "confirmed" and req.get("title")
+        if req.get("status") == "confirmed"
+        and req.get("title")
+        and str(req.get("category") or "").lower() not in {"budget", "timeline", "constraints", "responsibilities"}
     ]
-    if confirmed_titles:
+    if confirmed_titles and not _is_raw_or_generic_title(confirmed_titles[0]):
         return f"{confirmed_titles[0][:50]} Project"
 
     return "Project Overview"
@@ -163,6 +183,8 @@ class AIEngineGateway:
         raw_mode = (mode or os.getenv("CLARIVIO_AI_MODE", "auto")).strip().lower()
         if raw_mode not in {"auto", "http", "in_process"}:
             raw_mode = "auto"
+        if raw_mode == "auto" and os.getenv("VERCEL"):
+            raw_mode = "http"
         self.mode = raw_mode
         self.timeout_seconds = (
             timeout_seconds
@@ -465,24 +487,525 @@ class AIEngineGateway:
         concept_id: str,
         *,
         provider_overrides: dict[str, str] | None = None,
+        design_suite: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if provider_overrides is not None:
+            body["provider_overrides"] = provider_overrides
+        if design_suite is not None:
+            body["design_suite"] = design_suite
         return self._dispatch(
             lambda: self._call_http_json(
-                "POST", f"/projects/{project_id}/designs/{concept_id}/retry-image"
+                "POST",
+                f"/projects/{project_id}/designs/{concept_id}/retry-image",
+                json_body=body if body else None,
             ),
             lambda orch: self._to_dict(
                 orch.retry_design_concept_image(
                     project_id,
                     concept_id,
                     provider_overrides=provider_overrides,
+                    design_suite=design_suite,
                 )
             ),
         )
 
     def build_instant_intake(self, payload: dict[str, Any]) -> dict[str, Any]:
-        _ensure_repo_root_on_path()
-        from ai_engine.agents.instant_intake import build_instant_intake_snapshot
-        from ai_engine.schemas import AnalyzeProjectRequest, ClientMessage
+        msg_text = str(payload.get("new_message") or "").strip()
+        msg_id = str(payload.get("message_id") or "msg_1")
+        project_id = str(payload.get("project_id") or "pending")
+        try:
+            _ensure_repo_root_on_path()
+            from ai_engine.agents.instant_intake import build_instant_intake_snapshot
+            from ai_engine.schemas import AnalyzeProjectRequest, ClientMessage
+        except ImportError:
+            import re as _re
+
+            history_msgs: list[dict[str, str]] = []
+            for h_idx, h_item in enumerate(payload.get("message_history") or [], start=1):
+                if isinstance(h_item, dict):
+                    h_txt = str(h_item.get("text") or "").strip()
+                    if h_txt:
+                        history_msgs.append(
+                            {
+                                "message_id": str(h_item.get("message_id") or f"msg_{h_idx}"),
+                                "sender": "freelancer" if h_item.get("sender") == "freelancer" else "client",
+                                "text": h_txt,
+                            }
+                        )
+            if msg_text and not any(m["text"].strip() == msg_text for m in history_msgs):
+                history_msgs.append(
+                    {
+                        "message_id": f"msg_{len(history_msgs) + 1}" if history_msgs else msg_id,
+                        "sender": "client",
+                        "text": msg_text,
+                    }
+                )
+            combined_client_text = " ".join(
+                m["text"] for m in history_msgs if m["sender"] == "client"
+            ) or msg_text
+
+            sentences = [
+                s.strip()
+                for s in _re.split(r"(?<=[.!?])\s+|\n+", combined_client_text)
+                if s.strip()
+            ]
+            confirmed: list[dict[str, Any]] = []
+            unclear: list[dict[str, Any]] = []
+            vague_words: list[dict[str, Any]] = []
+            vague_terms = (
+                "simple",
+                "attractive",
+                "modern",
+                "clean",
+                "nice",
+                "as soon as possible",
+                "asap",
+                "popular",
+                "major",
+                "unique",
+                "fast",
+            )
+            budget_re = _re.compile(
+                r"(?:\bbudget\b|(?:₹|\$|€|£)\s*\d|\b(?:rs\.?|inr|usd|eur|gbp)\s*\d|\b\d+\s*(?:rs\.?|inr|usd|eur|gbp|dollars|rupees)\b)",
+                _re.IGNORECASE,
+            )
+            timeline_re = _re.compile(
+                r"(?:\b(?:timeline|deadline|launch|delivery)\b|\b\d+\s*(?:days?|weeks?|months?)\b|\bwithin\s+\d+\s+(?:days?|weeks?|months?)\b)",
+                _re.IGNORECASE,
+            )
+            constraints_re = _re.compile(
+                r"\b(?:wordpress|shopify|react|next\.?js|stripe|razorpay|paypal|ios|android|mobile|responsive|seo|hosting|cms|api)\b",
+                _re.IGNORECASE,
+            )
+            content_re = _re.compile(
+                r"\b(?:logo|copy|copywriting|content|photos|images|photography|branding|videos)\b",
+                _re.IGNORECASE,
+            )
+            resp_re = _re.compile(
+                r"\b(?:hosting|deploy|deployment|maintenance|maintain|domain|approvals?)\b",
+                _re.IGNORECASE,
+            )
+            budget_ev: list[dict[str, str]] = []
+            timeline_ev: list[dict[str, str]] = []
+            feat_evs: list[dict[str, str]] = []
+            constraint_ev: list[dict[str, str]] = []
+            content_ev: list[dict[str, str]] = []
+            resp_ev: list[dict[str, str]] = []
+
+            for idx, sent in enumerate(sentences[:8]):
+                lower_s = sent.lower()
+                ev = [{"message_id": msg_id, "quote": sent}]
+                is_budget = bool(budget_re.search(sent))
+                is_timeline = bool(timeline_re.search(sent))
+                if is_budget:
+                    budget_ev.extend(ev)
+                    confirmed.append(
+                        {
+                            "id": f"req_inst_budget_{idx}",
+                            "category": "budget",
+                            "title": "Budget Expectation",
+                            "description": sent,
+                            "status": "confirmed",
+                            "evidence": ev,
+                        }
+                    )
+                elif is_timeline:
+                    timeline_ev.extend(ev)
+                    confirmed.append(
+                        {
+                            "id": f"req_inst_time_{idx}",
+                            "category": "timeline",
+                            "title": "Timeline Target",
+                            "description": sent,
+                            "status": "confirmed",
+                            "evidence": ev,
+                        }
+                    )
+                else:
+                    feat_evs.extend(ev)
+                    feat_split_re = _re.compile(
+                        r"\b(?:where\s+(?:users?|patients?|customers?|clients?|doctors?|students?|visitors?)\s+can|to\s+|with\s+|including\s+|featuring\s+)\s*(.+)",
+                        _re.IGNORECASE,
+                    )
+                    m_clause = feat_split_re.search(sent)
+                    segment = (m_clause.group(1) if m_clause else sent).strip(" .!?")
+                    raw_parts = _re.split(r"\s*,\s*(?:and\s+)?|\s+\band\b\s+", segment)
+                    added_atomic = False
+                    for part in raw_parts:
+                        p_clean = part.strip(" .,;:-")
+                        p_clean = _re.sub(
+                            r"^(?:it\s+should\s+also\s+allow\s+(?:\w+\s+to\s+)?|also\s+allow\s+(?:\w+\s+to\s+)?|i\s+need\s+(?:a|an|the)?\s*|we\s+need\s+(?:a|an|the)?\s*|users?\s+should\s+be\s+able\s+to\s+)",
+                            "",
+                            p_clean,
+                            flags=_re.IGNORECASE,
+                        ).strip(" .,;:-")
+                        words = p_clean.split()
+                        if 2 <= len(words) <= 8:
+                            title_case = " ".join(w[:1].upper() + w[1:] for w in words[:5])
+                            confirmed.append(
+                                {
+                                    "id": f"req_inst_feat_{idx}_{len(confirmed)}",
+                                    "category": "features",
+                                    "title": title_case,
+                                    "description": sent,
+                                    "status": "confirmed",
+                                    "evidence": [{"message_id": msg_id, "quote": p_clean if p_clean in sent else sent}],
+                                }
+                            )
+                            added_atomic = True
+                    if not added_atomic:
+                        confirmed.append(
+                            {
+                                "id": f"req_inst_feat_{idx}",
+                                "category": "features",
+                                "title": sent[:72] + ("..." if len(sent) > 72 else ""),
+                                "description": sent,
+                                "status": "confirmed",
+                                "evidence": ev,
+                            }
+                        )
+                if constraints_re.search(sent):
+                    constraint_ev.extend(ev)
+                if content_re.search(sent):
+                    content_ev.extend(ev)
+                if resp_re.search(sent):
+                    resp_ev.extend(ev)
+
+                for vt in vague_terms:
+                    if _re.search(rf"\b{_re.escape(vt)}\b", lower_s):
+                        unclear.append(
+                            {
+                                "id": f"req_inst_unclear_{idx}_{vt.replace(' ', '_')}",
+                                "category": "design" if vt in {"simple", "attractive", "modern", "clean", "unique"} else "features",
+                                "title": f"Clarify '{vt}'",
+                                "description": sent,
+                                "status": "unclear",
+                                "evidence": ev,
+                            }
+                        )
+                        vague_words.append(
+                            {
+                                "term": vt,
+                                "why_vague": f"'{vt}' is subjective and needs measurable criteria.",
+                                "clarification_needed": f"Ask the client what '{vt}' means specifically.",
+                                "source_quote": {"message_id": msg_id, "quote": sent},
+                            }
+                        )
+                        break
+
+            present_cats = {r["category"] for r in confirmed}
+            missing = []
+            for mcat, mtitle in (
+                ("budget", "Confirmed Budget Scope"),
+                ("timeline", "Delivery Timeline & Milestones"),
+                ("constraints", "Technical & Hosting Constraints"),
+                ("content", "Brand Assets & Copy Responsibility"),
+                ("responsibilities", "Client vs Freelancer Responsibilities"),
+            ):
+                if mcat not in present_cats:
+                    missing.append(
+                        {
+                            "id": f"req_inst_miss_{mcat}",
+                            "category": mcat,
+                            "title": mtitle,
+                            "description": "Not specified in initial client message.",
+                            "status": "missing",
+                            "evidence": [],
+                        }
+                    )
+
+            all_reqs = confirmed + unclear + missing
+            lower_all = combined_client_text.lower()
+            domain_titles = (
+                ("bakery", ("Bakery Storefront Website", "ecommerce")),
+                ("cafe", ("Cafe & Bakery Website", "restaurant")),
+                ("restaurant", ("Restaurant Website", "restaurant")),
+                ("real estate", ("Real Estate Listing Portal", "realestate")),
+                ("property", ("Real Estate Listing Portal", "realestate")),
+                ("properties", ("Real Estate Listing Portal", "realestate")),
+                ("renting", ("Real Estate Listing Portal", "realestate")),
+                ("rental", ("Real Estate Listing Portal", "realestate")),
+                ("dental", ("Dental Clinic Website", "healthcare")),
+                ("hospital", ("Healthcare Appointment Platform", "healthcare")),
+                ("clinic", ("Healthcare Appointment Platform", "healthcare")),
+                ("doctor", ("Healthcare Appointment Platform", "healthcare")),
+                ("patient", ("Healthcare Appointment Platform", "healthcare")),
+                ("appointment", ("Healthcare Appointment Platform", "healthcare")),
+                ("clothing", ("Clothing Storefront Website", "ecommerce")),
+                ("fashion", ("Fashion E-Commerce Store", "ecommerce")),
+                ("ecommerce", ("E-Commerce Storefront", "ecommerce")),
+                ("e-commerce", ("E-Commerce Storefront", "ecommerce")),
+                ("shopping", ("Online Shopping Storefront", "ecommerce")),
+                ("fitness", ("Fitness App & Workout Tracker", "fitness")),
+                ("workout", ("Fitness App & Workout Tracker", "fitness")),
+                ("education", ("Education & Learning Platform", "education")),
+                ("event", ("Event Management Website", "agency")),
+                ("portfolio", ("Portfolio Showcase Website", "portfolio")),
+                ("saas", ("SaaS Web Application", "saas")),
+                ("dashboard", ("Dashboard Web Application", "saas")),
+                ("mobile app", ("Mobile Application", "saas")),
+            )
+            inferred_title, inferred_cat = next(
+                (pair for kw, pair in domain_titles if kw in lower_all),
+                ("Custom Digital Website", "saas"),
+            )
+            clean_lead = _re.sub(
+                r"^\s*(?:hi|hello|hey|dear\s+\w+|greetings)[,!.\s:-]+",
+                "",
+                " ".join((msg_text or combined_client_text).split()),
+                flags=_re.IGNORECASE,
+            ).strip()
+            lead_sents = [
+                s.strip() for s in _re.split(r"(?<=[.!?])\s+", clean_lead) if s.strip()
+            ]
+            lead_snippet = " ".join(lead_sents[:2]) if lead_sents else clean_lead
+            if len(lead_snippet) > 210:
+                lead_snippet = lead_snippet[:207].rsplit(" ", 1)[0] + "..."
+            summary_text = (
+                f"{inferred_title}: {lead_snippet}"
+                if lead_snippet and not lead_snippet.lower().startswith(inferred_title.lower())
+                else (lead_snippet or inferred_title)
+            )
+
+            feat_score = 75 if len(feat_evs) >= 2 else (55 if feat_evs else 15)
+            dim_specs = [
+                (
+                    "features",
+                    feat_score,
+                    [r["title"] for r in confirmed if r["category"] == "features"][:3],
+                    ["Confirm detailed edge cases and user interactions"] if feat_score < 85 else [],
+                    feat_evs[:2],
+                ),
+                (
+                    "constraints",
+                    55 if constraint_ev else 0,
+                    [constraint_ev[0]["quote"][:80]] if constraint_ev else [],
+                    ["Confirm hosting platform and integration requirements"] if constraint_ev else ["No hosting, tech stack, or integration constraints stated"],
+                    constraint_ev[:1],
+                ),
+                (
+                    "budget",
+                    80 if budget_ev else 0,
+                    [budget_ev[0]["quote"][:80]] if budget_ev else [],
+                    [] if budget_ev else ["No budget ceiling provided"],
+                    budget_ev[:1],
+                ),
+                (
+                    "timeline",
+                    80 if timeline_ev else 0,
+                    [timeline_ev[0]["quote"][:80]] if timeline_ev else [],
+                    [] if timeline_ev else ["No target launch date provided"],
+                    timeline_ev[:1],
+                ),
+                (
+                    "content",
+                    55 if content_ev else 0,
+                    [content_ev[0]["quote"][:80]] if content_ev else [],
+                    ["Confirm copy and media asset ownership"] if content_ev else ["Brand copy and media asset ownership not mentioned"],
+                    content_ev[:1],
+                ),
+                (
+                    "responsibilities",
+                    55 if resp_ev else 0,
+                    [resp_ev[0]["quote"][:80]] if resp_ev else [],
+                    [] if resp_ev else ["Approval, deployment, and maintenance roles not mentioned"],
+                    resp_ev[:1],
+                ),
+            ]
+            dimensions = []
+            for d_name, d_score, d_facts, d_gaps, d_ev in dim_specs:
+                if not d_ev:
+                    d_score = 0
+                    d_facts = []
+                d_level = "clear" if d_score >= 70 else ("partial" if d_score >= 30 else "missing")
+                dimensions.append(
+                    {
+                        "dimension": d_name,
+                        "score": d_score,
+                        "level": d_level,
+                        "confirmed_facts": d_facts,
+                        "gaps": d_gaps,
+                        "evidence": d_ev,
+                    }
+                )
+            overall_score = round(sum(d["score"] for d in dimensions) / len(dimensions))
+            overall_level = (
+                "clear" if overall_score >= 70 else ("partial" if overall_score >= 30 else "missing")
+            )
+
+            fast_questions: list[dict[str, Any]] = [
+                {
+                    "id": "q_1",
+                    "target_area": "features",
+                    "question": f"For the {inferred_title.lower()}, what specific user steps or screens are top priority for launch?",
+                    "why_it_matters": "Defines exact functional scope and launch priorities.",
+                    "priority": "high",
+                    "origin": "ai_suggestion",
+                }
+            ]
+            if not budget_ev:
+                fast_questions.append(
+                    {
+                        "id": f"q_{len(fast_questions) + 1}",
+                        "target_area": "budget",
+                        "question": f"What target budget range have you allocated for this {inferred_title.lower()}?",
+                        "why_it_matters": "Aligns implementation depth with approved budget.",
+                        "priority": "high",
+                        "origin": "ai_suggestion",
+                    }
+                )
+            if not timeline_ev:
+                fast_questions.append(
+                    {
+                        "id": f"q_{len(fast_questions) + 1}",
+                        "target_area": "timeline",
+                        "question": "What target launch date or milestone schedule are you working toward?",
+                        "why_it_matters": "Establishes realistic delivery milestones and review dates.",
+                        "priority": "high",
+                        "origin": "ai_suggestion",
+                    }
+                )
+            if vague_words:
+                vw_sample = ", ".join(f"'{v['term']}'" for v in vague_words[:2])
+                fast_questions.append(
+                    {
+                        "id": f"q_{len(fast_questions) + 1}",
+                        "target_area": "design",
+                        "question": f"You described {vw_sample} — can you share 1-2 reference apps or sites matching that look?",
+                        "why_it_matters": "Clarifies subjective style expectations upfront.",
+                        "priority": "medium",
+                        "origin": "ai_suggestion",
+                    }
+                )
+
+            fast_deliverables = [
+                {
+                    "id": f"deliv_{idx + 1}",
+                    "title": r["title"],
+                    "description": f"Verify client requirement: {r['description'][:110]}",
+                    "category": r["category"],
+                    "client_confirmed": True,
+                    "freelancer_completed": False,
+                    "origin": "client_confirmed",
+                    "client_evidence": r["evidence"],
+                }
+                for idx, r in enumerate(confirmed[:4])
+            ]
+            if not budget_ev:
+                fast_deliverables.append(
+                    {
+                        "id": f"deliv_{len(fast_deliverables) + 1}",
+                        "title": "Confirm Budget Range & Payment Terms",
+                        "description": "Verify client-approved budget limit and milestone payment schedule.",
+                        "category": "budget",
+                        "client_confirmed": False,
+                        "freelancer_completed": False,
+                        "origin": "ai_suggested",
+                        "client_evidence": [],
+                    }
+                )
+            if not timeline_ev:
+                fast_deliverables.append(
+                    {
+                        "id": f"deliv_{len(fast_deliverables) + 1}",
+                        "title": "Confirm Launch Date & Review Checkpoints",
+                        "description": "Verify target delivery deadline and client feedback windows.",
+                        "category": "timeline",
+                        "client_confirmed": False,
+                        "freelancer_completed": False,
+                        "origin": "ai_suggested",
+                        "client_evidence": [],
+                    }
+                )
+
+            default_palette = {
+                "primary_hex": "#6D1F35",
+                "secondary_hex": "#F4EDE6",
+                "accent_hex": "#B84A62",
+                "background_hex": "#FAF7F2",
+                "text_hex": "#1A1615",
+                "mood_explanation": f"Editorial warm palette tailored for {inferred_title}.",
+            }
+            default_typo = {
+                "heading_font": "Cormorant Garamond",
+                "body_font": "Inter",
+                "pairing_rationale": "Expressive serif display paired with legible sans-serif UI.",
+            }
+            slugs = (
+                ("split_editorial", "Split Editorial Showcase"),
+                ("minimal_clean", "Clean Modern System"),
+                ("bento_mosaic", "Modular Feature Grid"),
+                ("action_widget", "Focused Conversion Flow"),
+                ("brand_moodboard", "Brand Identity Board"),
+            )
+            curated_concepts = [
+                {
+                    "concept_id": f"concept_{idx + 1}",
+                    "name": f"{inferred_title.split()[0]} {c_title}",
+                    "fit_reason": f"Structured visual layout tailored for {inferred_title}.",
+                    "layout_architecture": slug,
+                    "design_category": inferred_title,
+                    "visual_style_summary": c_title,
+                    "layout_blueprint": ["Hero Header", "Core Features", "Social Proof", "Action CTA"],
+                    "color_palette": default_palette,
+                    "typography": default_typo,
+                    "style_tags": ["curated", slug.replace("_", "-")],
+                    "prompt_or_template_notes": f"Instant preview layout for {inferred_title}.",
+                    "image_status": "generated",
+                    "image_url": f"/design-templates/{inferred_cat}/{slug}.svg",
+                    "thumbnail_url": f"/design-templates/{inferred_cat}/{slug}.svg",
+                    "image_mime_type": "image/svg+xml",
+                    "image_generator_model": f"curated_template:{inferred_cat}:{slug}",
+                    "image_source": "curated_template",
+                    "is_curated_template": True,
+                    "template_key": f"{inferred_cat}:{slug}",
+                    "ai_image_state": "idle",
+                    "relevance_rank": idx + 1,
+                    "batch_number": 1,
+                }
+                for idx, (slug, c_title) in enumerate(slugs)
+            ]
+
+            return {
+                "project_id": project_id,
+                "project_title": inferred_title,
+                "is_instant_partial": True,
+                "analysis_version": max(1, len(history_msgs)),
+                "summary": summary_text,
+                "message_history": history_msgs
+                or [{"message_id": msg_id, "sender": "client", "text": msg_text}],
+                "requirements": all_reqs,
+                "clarity": {
+                    "overall_score": overall_score,
+                    "overall_level": overall_level,
+                    "dimensions": dimensions,
+                },
+                "vague_words": vague_words,
+                "contradictions": [],
+                "deliverables": fast_deliverables,
+                "clarification_questions": fast_questions,
+                "freelancer_suggestions": [],
+                "design": {
+                    "intelligence": {
+                        "website_type": inferred_title,
+                        "primary_purpose": f"Present core {inferred_title.lower()} offerings and guide visitors cleanly.",
+                        "target_audience": "Prospective clients and end users",
+                        "key_user_actions": [r["title"] for r in confirmed if r["category"] == "features"][:4]
+                        or ["Explore offerings", "Submit inquiry"],
+                    },
+                    "recommendations": {
+                        "layout_structure": ["Hero Header", "Core Features", "Trust & Social Proof", "Contact / CTA"],
+                        "color_palette": default_palette,
+                        "typography": default_typo,
+                        "visual_style_direction": f"Clean editorial hierarchy adapted for {inferred_title}.",
+                        "ui_components_to_prioritize": ["Primary Navigation", "Feature Cards", "Interactive Form"],
+                    },
+                    "concepts": curated_concepts,
+                },
+                "project_brief": None,
+                "comparison": None,
+            }
 
         if (
             self.mode == "in_process"
@@ -492,10 +1015,8 @@ class AIEngineGateway:
             req = AnalyzeProjectRequest.model_validate(payload)
             return self._get_orchestrator().build_instant_intake(req)
 
-        msg_text = str(payload.get("new_message") or "").strip()
-        msg_id = str(payload.get("message_id") or "msg_1")
         return build_instant_intake_snapshot(
-            project_id=str(payload.get("project_id") or "pending"),
+            project_id=project_id,
             full_history=[ClientMessage(message_id=msg_id, sender="client", text=msg_text)],
         )
 
@@ -662,9 +1183,11 @@ class ClientRequest(BaseModel):
     message: str | None = None
     new_message: str | None = None
     message_id: str | None = None
+    message_history: list[dict[str, Any]] = Field(default_factory=list)
     regenerate_design: bool = False
     generate_images: bool = True
     force_refresh: bool = False
+    ai_preferences: dict[str, Any] | None = None
 
 
 class BackendReanalyzeRequest(BaseModel):
@@ -674,6 +1197,8 @@ class BackendReanalyzeRequest(BaseModel):
     user_id: str | None = None
     generate_images: bool = True
     preserve_user_edits: bool = True
+    ai_preferences: dict[str, Any] | None = None
+    message_history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class BackendRefreshSectionRequest(BaseModel):
@@ -692,6 +1217,8 @@ class BackendRefreshSectionRequest(BaseModel):
     ]
     generate_images: bool = True
     preserve_user_edits: bool = True
+    ai_preferences: dict[str, Any] | None = None
+    message_history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SignUpRequest(BaseModel):
@@ -709,6 +1236,7 @@ class LoginRequest(BaseModel):
 
     email: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)
+    credentialToken: str | None = None
 
 
 class GuestAuthRequest(BaseModel):
@@ -808,6 +1336,13 @@ class BackendShowMoreDesignsRequest(BaseModel):
     count: int = Field(default=5, ge=1, le=10)
     report_version: int | None = None
     generate_images: bool = True
+    ai_preferences: dict[str, Any] | None = None
+
+
+class BackendRetryDesignImageRequest(BaseModel):
+    """Optional payload when retrying/generating a single design concept image."""
+
+    design_suite: dict[str, Any] | None = None
 
 
 class BackendDesignActionRequest(BaseModel):
@@ -840,6 +1375,7 @@ class ClarificationRequest(BaseModel):
     answers: list[ClarificationAnswer]
     reanalyze: bool = False
     generate_images: bool = False
+    ai_preferences: dict[str, Any] | None = None
 
 
 class ProjectBriefRequest(BaseModel):
@@ -1011,6 +1547,17 @@ class BackgroundJobManager:
                         job["updated_at"] = datetime.now(timezone.utc).isoformat()
                         self._persist_locked(job)
 
+        if os.getenv("VERCEL") or os.getenv("CLARIVIO_SYNC_JOBS", "").strip() == "1":
+            _runner()
+            with self._lock:
+                finished = dict(self._jobs[job_id])
+            if finished.get("status") == "failed":
+                raise HTTPException(
+                    status_code=int(finished.get("error_status") or 500),
+                    detail=str(finished.get("error") or "AI job failed."),
+                )
+            return finished
+
         self._executor.submit(_runner)
         return dict(record)
 
@@ -1086,7 +1633,10 @@ class BackgroundJobManager:
 
 def _load_default_store() -> Any:
     _ensure_repo_root_on_path()
-    from backend.store import BackendStore
+    try:
+        from backend.store import BackendStore
+    except ImportError:
+        from store import BackendStore
 
     return BackendStore()
 
@@ -1119,7 +1669,12 @@ def create_backend_app(
     frontend_dir: Path | str | None = None,
 ) -> FastAPI:
     """Create the CLARIVIO Backend FastAPI app connected to ai_engine and SQLite store."""
-    dist_dir = Path(frontend_dir) if frontend_dir is not None else (REPO_ROOT / "dist")
+    if frontend_dir is not None:
+        dist_dir = Path(frontend_dir)
+    elif (REPO_ROOT / "frontend" / "dist").is_dir():
+        dist_dir = REPO_ROOT / "frontend" / "dist"
+    else:
+        dist_dir = REPO_ROOT / "dist"
     dist_index = dist_dir / "index.html"
     ai = gateway or AIEngineGateway()
     db = store or _load_default_store()
@@ -1133,12 +1688,14 @@ def create_backend_app(
         window_seconds=60.0,
     )
     env_provider_defaults = {
-        "huggingface": os.getenv("CLARIVIO_HF_TOKEN", "").strip(),
-        "pollinations": os.getenv("CLARIVIO_POLLINATIONS_API_KEY", "").strip(),
-        "local_sd": os.getenv("CLARIVIO_LOCAL_SD_URL", "").strip(),
+        "nvidia": (
+            os.getenv("NVIDIA_API_KEY") or os.getenv("CLARIVIO_NVIDIA_API_KEY", "")
+        ).strip(),
     }
+    default_warmup = "0" if os.getenv("VERCEL") else "1"
     should_warmup = (
-        gateway is None and os.getenv("CLARIVIO_ENABLE_WARMUP", "1").strip() != "0"
+        gateway is None
+        and os.getenv("CLARIVIO_ENABLE_WARMUP", default_warmup).strip() != "0"
     )
 
     def _client_rate_key(request: Request, bucket: str) -> str:
@@ -1166,6 +1723,8 @@ def create_backend_app(
             actor_id = db.verify_session_token(token)
             if not actor_id:
                 raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+            if hasattr(db, "ensure_user_exists"):
+                db.ensure_user_exists(actor_id)
             if target_user_id and target_user_id.strip() and target_user_id.strip() != actor_id:
                 raise HTTPException(status_code=403, detail="Access forbidden for this user account.")
             if project_id:
@@ -1196,12 +1755,8 @@ def create_backend_app(
 
         cfg = ai._orchestrator.image_generator.config
         clean = (value or "").strip()
-        if provider_id == "huggingface":
-            ai._orchestrator.image_generator.config = replace(cfg, hf_token=clean)
-        elif provider_id == "pollinations":
-            ai._orchestrator.image_generator.config = replace(cfg, pollinations_api_key=clean)
-        elif provider_id == "local_sd":
-            ai._orchestrator.image_generator.config = replace(cfg, local_sd_url=clean)
+        if provider_id == "nvidia":
+            ai._orchestrator.image_generator.config = replace(cfg, nvidia_api_key=clean)
 
     def _reset_runtime_secrets_to_env() -> None:
         for pid, env_val in env_provider_defaults.items():
@@ -1217,10 +1772,25 @@ def create_backend_app(
         except Exception:
             return None
         return {
-            "huggingface": user_secrets.get("huggingface") or env_provider_defaults["huggingface"],
-            "pollinations": user_secrets.get("pollinations") or env_provider_defaults["pollinations"],
-            "local_sd": user_secrets.get("local_sd") or env_provider_defaults["local_sd"],
+            "nvidia": user_secrets.get("nvidia") or env_provider_defaults["nvidia"],
         }
+
+    def _resolve_ai_preferences(
+        user_id: str | None, request_prefs: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        merged: dict[str, Any] = {}
+        if user_id and hasattr(db, "get_user_preferences"):
+            try:
+                stored_ai = (db.get_user_preferences(user_id) or {}).get("ai")
+                if isinstance(stored_ai, dict):
+                    merged.update(stored_ai)
+            except Exception:
+                pass
+        if isinstance(request_prefs, dict):
+            for key, val in request_prefs.items():
+                if val is not None:
+                    merged[key] = val
+        return merged or None
 
     def _hydrate_saved_provider_secrets() -> None:
         if not hasattr(db, "list_all_integration_secrets_raw"):
@@ -1408,6 +1978,116 @@ def create_backend_app(
             attachments=data.attachments if data.attachments else None,
         )
 
+    def _is_complete_analysis_record(raw: Any) -> bool:
+        if not isinstance(raw, dict) or raw.get("is_instant_partial"):
+            return False
+        if not raw.get("model_used"):
+            return False
+        clarity = raw.get("clarity")
+        if not isinstance(clarity, dict) or len(clarity.get("dimensions") or []) < 6:
+            return False
+        design = raw.get("design")
+        if not isinstance(design, dict) or len(design.get("concepts") or []) < 5:
+            return False
+        intel = design.get("intelligence")
+        if not isinstance(intel, dict) or not str(intel.get("primary_purpose") or "").strip():
+            return False
+        if not isinstance(raw.get("project_brief"), dict):
+            return False
+        if not isinstance(raw.get("comparison"), dict):
+            return False
+        return bool(raw.get("summary"))
+
+    def _attach_follow_up_context(
+        ai_payload: dict[str, Any],
+        project_id: str,
+        existing_meta: dict[str, Any] | None,
+        *,
+        fallback_history: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Forward stored conversation history & validated prior analysis for stateless/HTTP calls."""
+        history_record = db.get_project_history(project_id) if existing_meta else None
+        latest_record = (existing_meta or {}).get("latest_record") or {}
+        raw_prior = (history_record or {}).get("latest_analysis") or latest_record
+
+        prior_messages: list[dict[str, Any]] = []
+        candidate_msgs = (
+            (history_record or {}).get("message_history")
+            or (
+                raw_prior.get("message_history")
+                if isinstance(raw_prior, dict) and _is_complete_analysis_record(raw_prior)
+                else None
+            )
+            or fallback_history
+            or []
+        )
+        for idx, msg in enumerate(candidate_msgs, start=1):
+            if not isinstance(msg, dict):
+                continue
+            txt = str(msg.get("text") or "").strip()
+            if not txt:
+                continue
+            prior_messages.append(
+                {
+                    "message_id": str(msg.get("message_id") or f"msg_{idx}"),
+                    "sender": "freelancer" if msg.get("sender") == "freelancer" else "client",
+                    "text": txt,
+                    "timestamp": msg.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        if not prior_messages and isinstance(latest_record, dict):
+            prev_text = str(latest_record.get("message") or "").strip()
+            if prev_text:
+                prior_messages.append(
+                    {
+                        "message_id": "msg_1",
+                        "sender": "client",
+                        "text": prev_text,
+                        "timestamp": latest_record.get("created_at")
+                        or datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+        if prior_messages:
+            ai_payload["message_history"] = prior_messages
+
+        if _is_complete_analysis_record(raw_prior):
+            prior_msgs = raw_prior.get("message_history") or prior_messages
+            if prior_msgs:
+                schema_keys = (
+                    "project_id",
+                    "analysis_version",
+                    "analyzed_at",
+                    "model_used",
+                    "message_history",
+                    "summary",
+                    "requirements",
+                    "clarity",
+                    "vague_words",
+                    "contradictions",
+                    "deliverables",
+                    "clarification_questions",
+                    "freelancer_suggestions",
+                    "design",
+                    "project_brief",
+                    "comparison",
+                    "section_timestamps",
+                )
+                prev_snapshot = {
+                    k: raw_prior[k]
+                    for k in schema_keys
+                    if k in raw_prior and raw_prior[k] is not None
+                }
+                if isinstance(prev_snapshot.get("deliverables"), list):
+                    prev_snapshot["deliverables"] = [
+                        d
+                        for d in prev_snapshot["deliverables"]
+                        if isinstance(d, dict)
+                        and d.get("origin") in ("client_confirmed", "ai_suggested")
+                        and (not d.get("client_confirmed") or d.get("client_evidence"))
+                    ]
+                prev_snapshot["message_history"] = prior_msgs
+                ai_payload["previous_analysis"] = prev_snapshot
+
     def _execute_analyze_request(
         data: ClientRequest,
         *,
@@ -1429,15 +2109,29 @@ def create_backend_app(
             "generate_images": data.generate_images,
             "force_refresh": data.force_refresh,
         }
+        resolved_ai_prefs = _resolve_ai_preferences(data.user_id, data.ai_preferences)
+        if resolved_ai_prefs is not None:
+            ai_payload["ai_preferences"] = resolved_ai_prefs
         provider_overrides = _user_provider_overrides(data.user_id)
         if provider_overrides is not None:
             ai_payload["provider_overrides"] = provider_overrides
         if data.message_id:
             ai_payload["message_id"] = data.message_id
 
+        existing_meta = db.get_project(project_id)
         if is_fresh_project is None:
-            existing_meta = db.get_project(project_id)
-            is_fresh_project = existing_meta is None or not existing_meta.get("latest_record")
+            is_fresh_project = (
+                existing_meta is None
+                or not _is_complete_analysis_record(existing_meta.get("latest_record"))
+            )
+
+        if not is_fresh_project or data.message_history:
+            _attach_follow_up_context(
+                ai_payload,
+                project_id,
+                existing_meta,
+                fallback_history=data.message_history,
+            )
 
         if is_fresh_project and on_progress is None and not data.force_refresh:
             cached_hit = _try_cached_analyze(
@@ -1508,6 +2202,8 @@ def create_backend_app(
         user_id: str | None = None,
         generate_images: bool = True,
         preserve_user_edits: bool = True,
+        ai_preferences: dict[str, Any] | None = None,
+        fallback_history: list[dict[str, Any]] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         meta = db.get_project(project_id)
@@ -1542,13 +2238,32 @@ def create_backend_app(
 
         resolved_user_id = user_id or (meta["user_id"] if meta else None)
         provider_overrides = _user_provider_overrides(resolved_user_id)
+        resolved_ai_prefs = _resolve_ai_preferences(resolved_user_id, ai_preferences)
         reanalyze_payload: dict[str, Any] = {
             "project_id": project_id,
             "generate_images": generate_images,
             "preserve_user_edits": preserve_user_edits,
         }
+        if resolved_ai_prefs is not None:
+            reanalyze_payload["ai_preferences"] = resolved_ai_prefs
         if provider_overrides is not None:
             reanalyze_payload["provider_overrides"] = provider_overrides
+        _attach_follow_up_context(
+            reanalyze_payload, project_id, meta, fallback_history=fallback_history
+        )
+        if (
+            "previous_analysis" not in reanalyze_payload
+            and "message_history" not in reanalyze_payload
+            and message_text
+        ):
+            reanalyze_payload["message_history"] = [
+                {
+                    "message_id": "msg_1",
+                    "sender": "client",
+                    "text": message_text,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            ]
         raw_output = ai.reanalyze(
             reanalyze_payload,
             on_progress=_handle_progress if on_progress is not None else None,
@@ -1571,6 +2286,9 @@ def create_backend_app(
         payload = data.model_dump(exclude_none=True)
         meta = db.get_project(data.project_id)
         owner_id = user_id or (meta.get("user_id") if meta else None)
+        resolved_ai_prefs = _resolve_ai_preferences(owner_id, data.ai_preferences)
+        if resolved_ai_prefs is not None:
+            payload["ai_preferences"] = resolved_ai_prefs
         provider_overrides = _user_provider_overrides(owner_id)
         if provider_overrides is not None:
             payload["provider_overrides"] = provider_overrides
@@ -1681,12 +2399,21 @@ def create_backend_app(
                         }
                     )
 
+                clarify_payload: dict[str, Any] = {
+                    "project_id": data.project_id,
+                    "new_message": combined_reply,
+                    "generate_images": data.generate_images,
+                }
+                clarify_prefs = _resolve_ai_preferences(data.user_id, data.ai_preferences)
+                if clarify_prefs is not None:
+                    clarify_payload["ai_preferences"] = clarify_prefs
+                _attach_follow_up_context(
+                    clarify_payload,
+                    data.project_id,
+                    db.get_project(data.project_id),
+                )
                 raw = ai.analyze(
-                    {
-                        "project_id": data.project_id,
-                        "new_message": combined_reply,
-                        "generate_images": data.generate_images,
-                    },
+                    clarify_payload,
                     on_progress=_handle_progress if on_progress is not None else None,
                 )
                 formatted = _format_analysis_response(
@@ -1732,13 +2459,23 @@ def create_backend_app(
             "ai_engine": ai_health,
         }
 
-    def _attach_session_token(user_dict: dict[str, Any]) -> dict[str, Any]:
-        if hasattr(db, "issue_session_token") and user_dict.get("userId"):
-            return {
-                **user_dict,
-                "sessionToken": db.issue_session_token(str(user_dict["userId"])),
-            }
-        return user_dict
+    def _attach_session_token(
+        user_dict: dict[str, Any], *, include_credential: bool = False
+    ) -> dict[str, Any]:
+        enriched = dict(user_dict)
+        uid = enriched.get("userId")
+        if uid and hasattr(db, "issue_session_token"):
+            enriched["sessionToken"] = db.issue_session_token(str(uid))
+        if (
+            include_credential
+            and uid
+            and not enriched.get("isGuest")
+            and hasattr(db, "issue_account_credential_token")
+        ):
+            cred_token = db.issue_account_credential_token(str(uid))
+            if cred_token:
+                enriched["credentialToken"] = cred_token
+        return enriched
 
     # Auth & Users (Persistent SQLite)
     @app.post("/api/auth/signup")
@@ -1751,16 +2488,21 @@ def create_backend_app(
                 password=data.password,
                 contact_number=data.contactNumber,
             )
-            return _attach_session_token(created)
+            return _attach_session_token(created, include_credential=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/auth/login")
     def login(data: LoginRequest, request: Request) -> dict[str, Any]:
         auth_limiter.check(_client_rate_key(request, "login"))
+        if data.credentialToken and hasattr(db, "rehydrate_user_from_credential_token"):
+            db.rehydrate_user_from_credential_token(
+                data.credentialToken,
+                email_hint=data.email,
+            )
         try:
             authenticated = db.authenticate_user(email=data.email, password=data.password)
-            return _attach_session_token(authenticated)
+            return _attach_session_token(authenticated, include_credential=True)
         except ValueError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
@@ -1782,7 +2524,15 @@ def create_backend_app(
     ) -> dict[str, Any]:
         _authorize_actor(request, target_user_id=user_id)
         try:
-            return db.update_user(user_id, data.model_dump(exclude_unset=True))
+            updated = db.update_user(user_id, data.model_dump(exclude_unset=True))
+            if (
+                not updated.get("isGuest")
+                and hasattr(db, "issue_account_credential_token")
+            ):
+                cred_token = db.issue_account_credential_token(user_id)
+                if cred_token:
+                    return {**updated, "credentialToken": cred_token}
+            return updated
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1815,6 +2565,9 @@ def create_backend_app(
             "generate_images": data.generate_images,
             "force_refresh": data.force_refresh,
         }
+        resolved_ai_prefs = _resolve_ai_preferences(resolved_user, data.ai_preferences)
+        if resolved_ai_prefs is not None:
+            ai_payload["ai_preferences"] = resolved_ai_prefs
         provider_overrides = _user_provider_overrides(resolved_user)
         if provider_overrides is not None:
             ai_payload["provider_overrides"] = provider_overrides
@@ -1822,7 +2575,18 @@ def create_backend_app(
             ai_payload["message_id"] = data.message_id
 
         existing_meta = db.get_project(project_id)
-        is_fresh = existing_meta is None or not existing_meta.get("latest_record")
+        is_fresh = (
+            existing_meta is None
+            or not _is_complete_analysis_record(existing_meta.get("latest_record"))
+        )
+
+        if not is_fresh or data.message_history:
+            _attach_follow_up_context(
+                ai_payload,
+                project_id,
+                existing_meta,
+                fallback_history=data.message_history,
+            )
 
         cached_result = (
             None
@@ -1859,6 +2623,49 @@ def create_backend_app(
             )
         except Exception:
             instant_partial = None
+
+        if os.getenv("VERCEL") or os.getenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "").strip() == "1":
+            job_id = f"job_{uuid4().hex[:12]}"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return {
+                "job_id": job_id,
+                "user_id": resolved_user or "",
+                "job_type": "analyze",
+                "project_id": project_id,
+                "status": "queued",
+                "execution_mode": "client_driven",
+                "stream_images": bool(data.generate_images),
+                "followup_endpoint": "/api/analyze",
+                "followup_payload": {
+                    "project_id": project_id,
+                    "user_id": resolved_user,
+                    "project_title": data.project_title,
+                    "attachments": data.attachments,
+                    "new_message": message_text,
+                    "message_id": data.message_id,
+                    "message_history": ai_payload.get("message_history", []),
+                    "regenerate_design": data.regenerate_design,
+                    "generate_images": False,
+                    "force_refresh": data.force_refresh,
+                    **({"ai_preferences": resolved_ai_prefs} if resolved_ai_prefs else {}),
+                },
+                "stage": "Initial analysis ready. Running full AI analysis...",
+                "stage_key": "new_request",
+                "ready_stages": ["new_request"],
+                "pending_pages": [
+                    "clarity_hub",
+                    "questions_checklist",
+                    "visual_resources",
+                    "project_brief",
+                ],
+                "image_progress": None,
+                "partial_result": instant_partial,
+                "result": None,
+                "error": None,
+                "error_status": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
 
         return jobs.submit(
             job_type="analyze",
@@ -1903,6 +2710,46 @@ def create_backend_app(
         )
         ai_limiter.check(_client_rate_key(request, "reanalyze"))
         resolved_user = data.user_id or actor_id
+        resolved_ai_prefs = _resolve_ai_preferences(resolved_user, data.ai_preferences)
+        if os.getenv("VERCEL") or os.getenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "").strip() == "1":
+            job_id = f"job_{uuid4().hex[:12]}"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return {
+                "job_id": job_id,
+                "user_id": resolved_user or "",
+                "job_type": "reanalyze",
+                "project_id": project_id,
+                "status": "queued",
+                "execution_mode": "client_driven",
+                "stream_images": bool(data.generate_images),
+                "followup_endpoint": f"/api/projects/{project_id}/reanalyze",
+                "followup_payload": {
+                    "project_id": project_id,
+                    "user_id": resolved_user,
+                    "generate_images": False,
+                    "preserve_user_edits": data.preserve_user_edits,
+                    **({"ai_preferences": resolved_ai_prefs} if resolved_ai_prefs else {}),
+                    **({"message_history": data.message_history} if data.message_history else {}),
+                },
+                "stage": "Re-analysing project requirements, clarity, and visuals...",
+                "stage_key": "queued",
+                "ready_stages": [],
+                "pending_pages": [
+                    "new_request",
+                    "clarity_hub",
+                    "questions_checklist",
+                    "visual_resources",
+                    "project_brief",
+                ],
+                "image_progress": None,
+                "partial_result": None,
+                "result": None,
+                "error": None,
+                "error_status": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+
         return jobs.submit(
             job_type="reanalyze",
             project_id=project_id,
@@ -1912,6 +2759,8 @@ def create_backend_app(
                 user_id=resolved_user,
                 generate_images=data.generate_images,
                 preserve_user_edits=data.preserve_user_edits,
+                ai_preferences=resolved_ai_prefs,
+                fallback_history=data.message_history,
                 on_progress=progress_cb,
             ),
             initial_stage="Re-analysing project requirements, clarity, and visuals...",
@@ -1940,6 +2789,8 @@ def create_backend_app(
             user_id=(data.user_id if data is not None and data.user_id else actor_id),
             generate_images=data.generate_images if data is not None else True,
             preserve_user_edits=data.preserve_user_edits if data is not None else True,
+            ai_preferences=data.ai_preferences if data is not None else None,
+            fallback_history=data.message_history if data is not None else None,
         )
 
     @app.post("/api/projects/{project_id}/refresh-section")
@@ -1950,16 +2801,58 @@ def create_backend_app(
         meta = db.get_project(project_id)
         owner_id = (meta or {}).get("user_id") or actor_id
         provider_overrides = _user_provider_overrides(owner_id)
+        resolved_ai_prefs = _resolve_ai_preferences(owner_id, data.ai_preferences)
         payload: dict[str, Any] = {
             "section": data.section,
             "generate_images": data.generate_images,
             "preserve_user_edits": data.preserve_user_edits,
         }
+        if resolved_ai_prefs is not None:
+            payload["ai_preferences"] = resolved_ai_prefs
         if provider_overrides is not None:
             payload["provider_overrides"] = provider_overrides
-        raw_output = ai.refresh_section(project_id, payload)
+        _attach_follow_up_context(
+            payload, project_id, meta, fallback_history=data.message_history
+        )
+        latest_rec = (meta or {}).get("latest_record") or {}
+        if (
+            "message_history" not in payload
+            and isinstance(latest_rec, dict)
+            and str(latest_rec.get("message") or "").strip()
+        ):
+            payload["message_history"] = [
+                {
+                    "message_id": "msg_1",
+                    "sender": "client",
+                    "text": str(latest_rec["message"]).strip(),
+                    "timestamp": latest_rec.get("created_at")
+                    or datetime.now(timezone.utc).isoformat(),
+                }
+            ]
+        try:
+            raw_output = ai.refresh_section(project_id, payload)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            msgs = payload.get("message_history") or []
+            if not msgs:
+                raise
+            last_text = str(msgs[-1].get("text") or "").strip()
+            if not last_text:
+                raise
+            analyze_fallback: dict[str, Any] = {
+                "project_id": project_id,
+                "new_message": last_text,
+                "message_history": msgs[:-1],
+                "regenerate_design": data.section == "visual_resources",
+                "generate_images": data.generate_images,
+                "force_refresh": True,
+            }
+            if provider_overrides is not None:
+                analyze_fallback["provider_overrides"] = provider_overrides
+            raw_output = ai.analyze(analyze_fallback)
         formatted = _format_analysis_response(raw_output)
-        return _persist_formatted_project(project_id, formatted)
+        return _persist_formatted_project(project_id, formatted, user_id=owner_id)
 
     @app.post(
         "/api/jobs/design-concepts/more", status_code=http_status.HTTP_202_ACCEPTED
@@ -1968,6 +2861,31 @@ def create_backend_app(
         data: BackendShowMoreDesignsRequest, request: Request
     ) -> dict[str, Any]:
         actor_id = _authorize_actor(request, project_id=data.project_id)
+        if os.getenv("VERCEL") or os.getenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "").strip() == "1":
+            job_id = f"job_{uuid4().hex[:12]}"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return {
+                "job_id": job_id,
+                "user_id": actor_id or "",
+                "job_type": "show_more_designs",
+                "project_id": data.project_id,
+                "status": "queued",
+                "execution_mode": "client_driven",
+                "followup_endpoint": "/api/design-concepts/more",
+                "followup_payload": data.model_dump(mode="json", exclude_none=True),
+                "stage": "Generating 5 additional visual concepts...",
+                "stage_key": "visual_specs",
+                "ready_stages": [],
+                "pending_pages": ["visual_resources", "design_images"],
+                "image_progress": None,
+                "partial_result": None,
+                "result": None,
+                "error": None,
+                "error_status": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+
         return jobs.submit(
             job_type="show_more_designs",
             project_id=data.project_id,
@@ -1984,6 +2902,40 @@ def create_backend_app(
         actor_id = _authorize_actor(
             request, target_user_id=data.user_id, project_id=data.project_id
         )
+        if os.getenv("VERCEL") or os.getenv("CLARIVIO_CLIENT_DRIVEN_JOBS", "").strip() == "1":
+            resolved_clar_user = data.user_id or actor_id or ""
+            job_id = f"job_{uuid4().hex[:12]}"
+            now_iso = datetime.now(timezone.utc).isoformat()
+            return {
+                "job_id": job_id,
+                "user_id": resolved_clar_user,
+                "job_type": "clarifications",
+                "project_id": data.project_id,
+                "status": "queued",
+                "execution_mode": "client_driven",
+                "followup_endpoint": "/api/clarifications",
+                "followup_payload": {
+                    **data.model_dump(mode="json"),
+                    "user_id": resolved_clar_user or data.user_id,
+                },
+                "stage": "Saving client answers and re-analysing project...",
+                "stage_key": "new_request",
+                "ready_stages": [],
+                "pending_pages": [
+                    "clarity_hub",
+                    "questions_checklist",
+                    "visual_resources",
+                    "project_brief",
+                ],
+                "image_progress": None,
+                "partial_result": None,
+                "result": None,
+                "error": None,
+                "error_status": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+
         return jobs.submit(
             job_type="clarifications",
             project_id=data.project_id,
@@ -2311,10 +3263,15 @@ def create_backend_app(
         variant_slug: str,
         variant: str | None = Query(default=None),
     ) -> Response:
-        _ensure_repo_root_on_path()
-        from ai_engine.curated_designs import render_template_svg
+        try:
+            _ensure_repo_root_on_path()
+            from ai_engine.curated_designs import render_template_svg
 
-        svg_bytes = render_template_svg(category, variant_slug)
+            svg_bytes = render_template_svg(category, variant_slug)
+        except ImportError:
+            svg_bytes = ai._http_request(
+                "GET", f"/design-templates/{category}/{variant_slug}.svg"
+            ).content
         return Response(
             content=svg_bytes,
             media_type="image/svg+xml",
@@ -2329,6 +3286,7 @@ def create_backend_app(
         project_id: str,
         concept_id: str,
         variant: str | None = Query(default=None),
+        template_key: str | None = Query(default=None),
     ) -> Response:
         try:
             image_bytes, mime_type = ai.get_design_image(project_id, concept_id)
@@ -2343,31 +3301,71 @@ def create_backend_app(
                 },
             )
         except HTTPException as exc:
-            if exc.status_code == 404:
+            if exc.status_code in {404, 503}:
                 meta = db.get_project(project_id)
                 latest_design = (meta or {}).get("latest_record", {}).get("design") or {}
+                matched_concept = None
+                resolved_tkey = (template_key or "").strip()
                 for concept in latest_design.get("concepts") or []:
-                    if concept.get("concept_id") == concept_id and concept.get("template_key"):
+                    if concept.get("concept_id") == concept_id:
+                        matched_concept = concept
+                        if not resolved_tkey:
+                            resolved_tkey = str(concept.get("template_key") or "").strip()
+                        break
+
+                if matched_concept is not None:
+                    data_url = str(matched_concept.get("image_data_url") or "").strip()
+                    if data_url.startswith("data:") and ";base64," in data_url:
+                        header_part, b64_part = data_url.split(";base64,", 1)
+                        mime = header_part[5:] or "image/webp"
+                        try:
+                            raw_bytes = base64.b64decode(b64_part)
+                            return Response(
+                                content=raw_bytes,
+                                media_type=mime,
+                                headers={
+                                    "Cache-Control": "public, max-age=3600",
+                                    "X-Clarivio-Variant": variant or "full",
+                                },
+                            )
+                        except Exception:
+                            pass
+
+                if resolved_tkey or matched_concept is not None:
+                    fallback_tkey = resolved_tkey or "saas:minimal_clean"
+                    try:
                         _ensure_repo_root_on_path()
                         from ai_engine.curated_designs import (
                             parse_template_key,
                             render_concept_svg,
                         )
 
-                        cat, slug = parse_template_key(str(concept["template_key"]))
-                        return Response(
-                            content=render_concept_svg(
-                                concept,
+                        cat, slug = parse_template_key(fallback_tkey)
+                        if matched_concept is not None:
+                            svg_bytes = render_concept_svg(
+                                matched_concept,
                                 intelligence=latest_design.get("intelligence"),
                                 category_key=cat,
                                 variant_slug=slug,
-                            ),
-                            media_type="image/svg+xml",
-                            headers={
-                                "Cache-Control": "public, max-age=3600",
-                                "X-Clarivio-Variant": variant or "full",
-                            },
-                        )
+                            )
+                        else:
+                            from ai_engine.curated_designs import render_template_svg
+
+                            svg_bytes = render_template_svg(cat, slug)
+                    except ImportError:
+                        cat, _, slug = fallback_tkey.partition(":")
+                        svg_bytes = ai._http_request(
+                            "GET",
+                            f"/design-templates/{cat or 'saas'}/{slug or 'minimal_clean'}.svg",
+                        ).content
+                    return Response(
+                        content=svg_bytes,
+                        media_type="image/svg+xml",
+                        headers={
+                            "Cache-Control": "public, max-age=3600",
+                            "X-Clarivio-Variant": variant or "full",
+                        },
+                    )
             raise
 
     @app.get("/api/projects/{project_id}/designs/{concept_id}/export")
@@ -2379,20 +3377,69 @@ def create_backend_app(
 
     @app.post("/api/projects/{project_id}/designs/{concept_id}/retry-image")
     def retry_design_concept_image(
-        project_id: str, concept_id: str, request: Request
+        project_id: str,
+        concept_id: str,
+        request: Request,
+        data: BackendRetryDesignImageRequest | None = None,
     ) -> dict[str, Any]:
         actor_id = _authorize_actor(request, project_id=project_id)
         meta = db.get_project(project_id)
         owner_id = (meta or {}).get("user_id") or actor_id
         provider_overrides = _user_provider_overrides(owner_id)
-        result = _rewrite_image_urls(
-            ai.retry_design_image(
-                project_id, concept_id, provider_overrides=provider_overrides
+        latest_record = (meta or {}).get("latest_record")
+        stored_design = (
+            latest_record.get("design")
+            if isinstance(latest_record, dict)
+            else None
+        ) or (data.design_suite if data is not None else None)
+        try:
+            result = _rewrite_image_urls(
+                ai.retry_design_image(
+                    project_id,
+                    concept_id,
+                    provider_overrides=provider_overrides,
+                    design_suite=stored_design,
+                )
             )
+        except HTTPException as exc:
+            if exc.status_code != 404 or not isinstance(stored_design, dict):
+                raise
+            result = _rewrite_image_urls(
+                ai.retry_design_image(
+                    project_id,
+                    concept_id,
+                    provider_overrides=provider_overrides,
+                    design_suite=stored_design,
+                )
+            )
+        fresh_meta = db.get_project(project_id)
+        fresh_latest = (fresh_meta or {}).get("latest_record")
+        base_record = (
+            fresh_latest
+            if isinstance(fresh_latest, dict)
+            else (latest_record if isinstance(latest_record, dict) else None)
         )
-        latest = _try_fetch_project(project_id)
-        if latest is not None:
-            _persist_formatted_project(project_id, latest)
+        updated_concept = result.get("concept")
+        if isinstance(base_record, dict) and isinstance(result.get("design_suite"), dict):
+            existing_design = base_record.get("design")
+            if (
+                isinstance(existing_design, dict)
+                and isinstance(existing_design.get("concepts"), list)
+                and isinstance(updated_concept, dict)
+            ):
+                merged_concepts = [
+                    updated_concept if c.get("concept_id") == concept_id else c
+                    for c in existing_design["concepts"]
+                ]
+                merged_design = {**existing_design, "concepts": merged_concepts}
+            else:
+                merged_design = result["design_suite"]
+            updated_record = {**base_record, "design": merged_design}
+            _persist_formatted_project(project_id, updated_record, user_id=owner_id)
+        else:
+            latest = _try_fetch_project(project_id)
+            if latest is not None:
+                _persist_formatted_project(project_id, latest, user_id=owner_id)
         return result
 
     @app.post("/api/design-selection")
@@ -2544,27 +3591,41 @@ def create_backend_app(
     def _resolve_images_dir() -> Path:
         if ai._orchestrator is not None:
             return Path(ai._orchestrator.image_generator.config.generated_images_dir)
-        _ensure_repo_root_on_path()
-        from ai_engine.config import DEFAULT_CONFIG
+        try:
+            _ensure_repo_root_on_path()
+            from ai_engine.config import DEFAULT_CONFIG
 
-        return Path(DEFAULT_CONFIG.generated_images_dir)
+            return Path(DEFAULT_CONFIG.generated_images_dir)
+        except ImportError:
+            fallback_dir = (
+                "/tmp/clarivio_ai_data/generated_images"
+                if os.getenv("VERCEL")
+                else str(REPO_ROOT / "ai_engine" / ".local_data" / "generated_images")
+            )
+            return Path(os.getenv("CLARIVIO_GENERATED_IMAGES_DIR", fallback_dir))
 
     def _build_integrations_payload(user_id: str) -> dict[str, Any]:
-        _ensure_repo_root_on_path()
-        from ai_engine.config import DEFAULT_CONFIG
+        try:
+            _ensure_repo_root_on_path()
+            from ai_engine.config import DEFAULT_CONFIG
+
+            default_model = DEFAULT_CONFIG.model_name
+        except ImportError:
+            default_model = os.getenv("CLARIVIO_OLLAMA_MODEL", "qwen3.5:4b")
 
         secrets_raw = db.get_integration_secrets_raw(user_id)
         try:
             ai_health = ai.check_health()
         except Exception:
-            ai_health = {"connected": False, "model_name": DEFAULT_CONFIG.model_name, "available_models": []}
+            ai_health = {"connected": False, "model_name": default_model, "available_models": []}
 
         available_models = ai_health.get("available_models") or [
-            ai_health.get("model_name") or DEFAULT_CONFIG.model_name
+            ai_health.get("model_name") or default_model
         ]
-        hf_secret = secrets_raw.get("huggingface") or os.getenv("HF_TOKEN", "").strip()
-        pol_secret = secrets_raw.get("pollinations") or os.getenv("CLARIVIO_POLLINATIONS_API_KEY", "").strip()
-        sd_url = secrets_raw.get("local_sd") or os.getenv("CLARIVIO_LOCAL_SD_URL", "").strip()
+        cf_secret = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+        nv_secret = secrets_raw.get("nvidia") or (
+            os.getenv("NVIDIA_API_KEY") or os.getenv("CLARIVIO_NVIDIA_API_KEY", "")
+        ).strip()
 
         def _mask(v: str) -> str:
             c = v.strip()
@@ -2574,49 +3635,35 @@ def create_backend_app(
 
         api_providers = [
             {
-                "id": "huggingface",
-                "name": "Hugging Face Inference",
-                "description": "High-throughput FLUX.1-schnell visual concept generation via secure server-side HF token.",
+                "id": "cloudflare",
+                "name": "Cloudflare Workers AI",
+                "description": "Fast FLUX.1-schnell visual concept generation via Cloudflare Workers AI.",
                 "category": "api_key",
                 "inputType": "password",
-                "credentialLabel": "Hugging Face API Token",
-                "placeholder": "hf_...",
+                "credentialLabel": "Cloudflare API Token",
+                "placeholder": "cf_...",
                 "supported": True,
-                "connected": bool(hf_secret),
-                "source": "user_saved" if secrets_raw.get("huggingface") else ("server_env" if os.getenv("HF_TOKEN", "").strip() else "none"),
-                "maskedCredential": _mask(hf_secret),
+                "connected": bool(cf_secret and os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()),
+                "source": "server_env" if (cf_secret and os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()) else "none",
+                "maskedCredential": _mask(cf_secret),
             },
             {
-                "id": "pollinations",
-                "name": "Pollinations Image API",
-                "description": "Higher-rate Flux visual generation using a server-stored Pollinations API key.",
+                "id": "nvidia",
+                "name": "NVIDIA FLUX.2",
+                "description": "High-craft visual concept generation via NVIDIA NIM FLUX.2 Klein 4B.",
                 "category": "api_key",
                 "inputType": "password",
-                "credentialLabel": "Pollinations API Key",
-                "placeholder": "pk_...",
+                "credentialLabel": "NVIDIA API Key",
+                "placeholder": "nvapi-...",
                 "supported": True,
-                "connected": bool(pol_secret),
-                "source": "user_saved" if secrets_raw.get("pollinations") else ("server_env" if os.getenv("CLARIVIO_POLLINATIONS_API_KEY", "").strip() else "none"),
-                "maskedCredential": _mask(pol_secret),
-            },
-            {
-                "id": "local_sd",
-                "name": "Local Stable Diffusion (Automatic1111)",
-                "description": "Self-hosted local diffusion WebUI endpoint URL running on your machine.",
-                "category": "endpoint",
-                "inputType": "url",
-                "credentialLabel": "Local WebUI URL",
-                "placeholder": "http://127.0.0.1:7860",
-                "supported": True,
-                "connected": bool(sd_url),
-                "source": "user_saved" if secrets_raw.get("local_sd") else ("server_env" if os.getenv("CLARIVIO_LOCAL_SD_URL", "").strip() else "none"),
-                "maskedCredential": sd_url if sd_url else "",
+                "connected": bool(nv_secret),
+                "source": "user_saved" if secrets_raw.get("nvidia") else ("server_env" if (os.getenv("NVIDIA_API_KEY") or os.getenv("CLARIVIO_NVIDIA_API_KEY", "")).strip() else "none"),
+                "maskedCredential": _mask(nv_secret),
             },
         ]
 
         google_oauth_ready = bool(os.getenv("CLARIVIO_GOOGLE_CLIENT_ID", "").strip())
         github_oauth_ready = bool(os.getenv("CLARIVIO_GITHUB_CLIENT_ID", "").strip())
-        slack_oauth_ready = bool(os.getenv("CLARIVIO_SLACK_CLIENT_ID", "").strip())
 
         oauth_apps = [
             {
@@ -2652,29 +3699,26 @@ def create_backend_app(
                 "status": "ready" if github_oauth_ready else "coming_soon",
                 "statusLabel": "Available" if github_oauth_ready else "Coming Soon · OAuth Setup Required",
             },
-            {
-                "id": "slack",
-                "name": "Slack",
-                "description": "Send project clarity alerts and client question lists to channels.",
-                "category": "oauth",
-                "supported": slack_oauth_ready,
-                "available": slack_oauth_ready,
-                "connected": False,
-                "status": "ready" if slack_oauth_ready else "coming_soon",
-                "statusLabel": "Available" if slack_oauth_ready else "Coming Soon · OAuth Setup Required",
-            },
         ]
 
         connected_apps = [
             {
                 "id": "ollama",
-                "name": "Local Ollama Engine",
-                "type": "Local AI Runtime",
+                "name": (
+                    "Cloud LLM Engine"
+                    if ai_health.get("provider") == "openai_compatible"
+                    else "Local Ollama Engine"
+                ),
+                "type": (
+                    "Cloud AI Runtime"
+                    if ai_health.get("provider") == "openai_compatible"
+                    else "Local AI Runtime"
+                ),
                 "status": "connected" if ai_health.get("connected") else "disconnected",
                 "detail": (
                     f"{ai_health.get('model_name')} at {ai_health.get('host', 'http://127.0.0.1:11434')}"
                     if ai_health.get("connected")
-                    else "Start Ollama service locally to enable live inference."
+                    else "Configure GROQ_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY or start Ollama locally."
                 ),
                 "canDisconnect": False,
             },
@@ -2698,7 +3742,7 @@ def create_backend_app(
 
         return {
             "availableModels": list(dict.fromkeys(str(m) for m in available_models if m)),
-            "defaultModel": str(ai_health.get("model_name") or DEFAULT_CONFIG.model_name),
+            "defaultModel": str(ai_health.get("model_name") or default_model),
             "ollamaConnected": bool(ai_health.get("connected")),
             "apiProviders": api_providers,
             "oauthApps": oauth_apps,
@@ -2741,7 +3785,7 @@ def create_backend_app(
     @app.post("/api/users/{user_id}/password")
     def change_user_password(
         user_id: str, data: ChangePasswordRequest, request: Request
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         _authorize_actor(request, target_user_id=user_id)
         try:
             db.change_user_password(
@@ -2749,7 +3793,15 @@ def create_backend_app(
                 current_password=data.currentPassword,
                 new_password=data.newPassword,
             )
-            return {"status": "ok", "message": "Password updated successfully."}
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "message": "Password updated successfully.",
+            }
+            if hasattr(db, "issue_account_credential_token"):
+                cred_token = db.issue_account_credential_token(user_id)
+                if cred_token:
+                    payload["credentialToken"] = cred_token
+            return payload
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -2875,19 +3927,12 @@ def create_backend_app(
         user_id: str, provider_id: str, data: IntegrationConnectRequest, request: Request
     ) -> dict[str, Any]:
         _authorize_actor(request, target_user_id=user_id)
-        if provider_id not in {"huggingface", "pollinations", "local_sd"}:
+        if provider_id not in {"nvidia"}:
             raise HTTPException(
                 status_code=400,
-                detail=f"Integration '{provider_id}' requires server OAuth configuration and cannot accept manual tokens.",
+                detail=f"Integration '{provider_id}' requires server configuration and cannot accept manual tokens.",
             )
         credential = data.credential.strip()
-        if provider_id == "local_sd" and not (
-            credential.startswith("http://") or credential.startswith("https://")
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="Local Stable Diffusion URL must start with http:// or https://",
-            )
         try:
             db.save_integration_secret(user_id, provider_id, credential)
             owners = db.count_secret_owners() if hasattr(db, "count_secret_owners") else 1
@@ -2904,7 +3949,7 @@ def create_backend_app(
         user_id: str, provider_id: str, request: Request
     ) -> dict[str, Any]:
         _authorize_actor(request, target_user_id=user_id)
-        if provider_id not in {"huggingface", "pollinations", "local_sd"}:
+        if provider_id not in {"nvidia"}:
             raise HTTPException(
                 status_code=400,
                 detail=f"Cannot disconnect '{provider_id}' directly.",

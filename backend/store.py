@@ -8,6 +8,7 @@ briefs on disk across Backend restarts without requiring external DB drivers.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
 import hmac
 import json
@@ -21,7 +22,11 @@ from typing import Any
 from uuid import uuid4
 
 BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = BACKEND_DIR / ".local_data" / "clarivio_backend.db"
+DEFAULT_DB_PATH = (
+    Path("/tmp/clarivio_backend.db")
+    if os.getenv("VERCEL")
+    else (BACKEND_DIR / ".local_data" / "clarivio_backend.db")
+)
 
 _ALLOWED_EXTRA_COLUMNS = frozenset(
     {
@@ -1078,29 +1083,45 @@ class BackendStore:
             return "••••"
         return f"{clean[:3]}••••{clean[-4:]}"
 
-    def _ensure_user_row_locked(self, user_id: str) -> sqlite3.Row:
+    def _ensure_user_row_locked(
+        self, user_id: str, *, allow_hydrate: bool = False
+    ) -> sqlite3.Row:
         row = self._conn.execute(
             "SELECT * FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
         if row is not None:
             return row
-        if user_id == "guest":
+        if user_id == "guest" or allow_hydrate:
             now = _utc_now_iso()
+            is_guest = 1 if user_id == "guest" else 0
+            display_name = "Guest" if is_guest else "Clarivio User"
+            username = "Guest" if is_guest else user_id
+            email = "" if is_guest else f"{user_id}@session.local"
             self._conn.execute(
                 """
-                INSERT INTO users (
+                INSERT OR IGNORE INTO users (
                     user_id, full_name, username, email, contact_number,
                     profile_picture, preferred_language, theme_preference,
                     password_hash, is_guest, created_at, updated_at
-                ) VALUES ('guest', 'Guest', 'Guest', '', '', '', 'English', 'light', '', 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, '', '', 'English', 'light', '', ?, ?, ?)
                 """,
-                (now, now),
+                (user_id, display_name, username, email, is_guest, now, now),
             )
             self._conn.commit()
-            return self._conn.execute(
-                "SELECT * FROM users WHERE user_id = 'guest'"
+            hydrated = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
             ).fetchone()
+            if hydrated is not None:
+                return hydrated
         raise KeyError(f"User '{user_id}' not found.")
+
+    def ensure_user_exists(self, user_id: str) -> None:
+        """Ensure an authenticated user_id has a backing row in this instance's SQLite store."""
+        clean_id = (user_id or "").strip()
+        if not clean_id:
+            return
+        with self._lock:
+            self._ensure_user_row_locked(clean_id, allow_hydrate=True)
 
     def get_user_preferences(self, user_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1580,16 +1601,24 @@ class BackendStore:
         with self._lock:
             self._ensure_user_row_locked(user_id)
             token_id = f"ses-{uuid4().hex[:16]}"
-            raw_secret = secrets.token_urlsafe(32)
-            sig = hmac.new(
-                self._root_key,
-                f"{token_id}.{user_id}.{raw_secret}".encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            token = f"clv_{token_id}.{raw_secret}.{sig}"
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             now_dt = datetime.now(timezone.utc)
             expires_dt = now_dt + timedelta(hours=max(1, ttl_hours))
+            claims = json.dumps(
+                {
+                    "uid": user_id,
+                    "exp": int(expires_dt.timestamp()),
+                    "n": secrets.token_urlsafe(12),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            payload_b64 = base64.urlsafe_b64encode(claims).decode("ascii").rstrip("=")
+            sig = hmac.new(
+                self._root_key,
+                f"{token_id}.{payload_b64}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            token = f"clv_{token_id}.{payload_b64}.{sig}"
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
             self._conn.execute(
                 """
                 INSERT INTO auth_sessions (
@@ -1619,8 +1648,8 @@ class BackendStore:
         if len(parts) != 3:
             return None
         token_id = parts[0][4:]
-        raw_secret, sig_hex = parts[1], parts[2]
-        if not token_id or not raw_secret or not sig_hex:
+        payload_part, sig_hex = parts[1], parts[2]
+        if not token_id or not payload_part or not sig_hex:
             return None
         token_hash = hashlib.sha256(clean.encode("utf-8")).hexdigest()
         with self._lock:
@@ -1628,29 +1657,59 @@ class BackendStore:
                 """
                 SELECT s.user_id, s.token_hash, s.expires_at, s.revoked
                 FROM auth_sessions s
-                JOIN users u ON u.user_id = s.user_id
                 WHERE s.token_id = ?
                 """,
                 (token_id,),
             ).fetchone()
-            if row is None or int(row["revoked"] or 0) != 0:
-                return None
-            if not hmac.compare_digest(token_hash, str(row["token_hash"])):
-                return None
+            if row is not None:
+                if int(row["revoked"] or 0) != 0:
+                    return None
+                if not hmac.compare_digest(token_hash, str(row["token_hash"])):
+                    return None
+                expected_new = hmac.new(
+                    self._root_key,
+                    f"{token_id}.{payload_part}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                expected_legacy = hmac.new(
+                    self._root_key,
+                    f"{token_id}.{row['user_id']}.{payload_part}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                if not (
+                    hmac.compare_digest(expected_new, sig_hex)
+                    or hmac.compare_digest(expected_legacy, sig_hex)
+                ):
+                    return None
+                try:
+                    expires_at = datetime.fromisoformat(str(row["expires_at"]))
+                except ValueError:
+                    return None
+                if expires_at <= datetime.now(timezone.utc):
+                    return None
+                uid = str(row["user_id"])
+                self._ensure_user_row_locked(uid, allow_hydrate=True)
+                return uid
+
+            # Stateless verification across serverless instances sharing CLARIVIO_SECRET_KEY
             expected_sig = hmac.new(
                 self._root_key,
-                f"{token_id}.{row['user_id']}.{raw_secret}".encode("utf-8"),
+                f"{token_id}.{payload_part}".encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()
             if not hmac.compare_digest(expected_sig, sig_hex):
                 return None
             try:
-                expires_at = datetime.fromisoformat(str(row["expires_at"]))
-            except ValueError:
+                padded = payload_part + "=" * (-len(payload_part) % 4)
+                claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                uid = str(claims.get("uid") or "").strip()
+                exp_ts = int(claims.get("exp") or 0)
+            except Exception:
                 return None
-            if expires_at <= datetime.now(timezone.utc):
+            if not uid or exp_ts <= int(datetime.now(timezone.utc).timestamp()):
                 return None
-            return str(row["user_id"])
+            self._ensure_user_row_locked(uid, allow_hydrate=True)
+            return uid
 
     def revoke_session_token(self, token: str) -> bool:
         """Revoke an active bearer session token."""
@@ -1663,8 +1722,192 @@ class BackendStore:
                 "UPDATE auth_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
                 (token_hash,),
             )
+            if int(cur.rowcount or 0) == 0 and clean.startswith("clv_"):
+                parts = clean.split(".")
+                if len(parts) == 3 and parts[0][4:]:
+                    now_iso = _utc_now_iso()
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO auth_sessions (
+                            token_id, token_hash, user_id, created_at, expires_at, revoked
+                        ) VALUES (?, ?, 'revoked', ?, ?, 1)
+                        """,
+                        (parts[0][4:], token_hash, now_iso, now_iso),
+                    )
             self._conn.commit()
-            return int(cur.rowcount or 0) > 0
+            return True
+
+    def issue_account_credential_token(self, user_id: str) -> str | None:
+        """Issue an HMAC-signed account credential snapshot (hashed password only) for stateless container login recovery."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None or bool(row["is_guest"]) or not row["password_hash"]:
+                return None
+            clean_email = str(row["email"] or "").strip().lower()
+            if not clean_email or clean_email.endswith("@session.local"):
+                return None
+            profile_pic = str(row["profile_picture"] or "")
+            if len(profile_pic) > 2048:
+                profile_pic = ""
+            claims = json.dumps(
+                {
+                    "uid": str(row["user_id"]),
+                    "fn": str(row["full_name"] or ""),
+                    "un": str(row["username"] or ""),
+                    "em": clean_email,
+                    "cn": str(row["contact_number"] or ""),
+                    "pp": profile_pic,
+                    "pl": str(row["preferred_language"] or "English"),
+                    "tp": str(row["theme_preference"] or "light"),
+                    "ph": str(row["password_hash"]),
+                    "ca": str(row["created_at"] or ""),
+                    "ua": str(row["updated_at"] or ""),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            payload_b64 = base64.urlsafe_b64encode(claims).decode("ascii").rstrip("=")
+            sig = hmac.new(
+                self._root_key,
+                f"clv_acct_1.{payload_b64}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            return f"clv_acct_1.{payload_b64}.{sig}"
+
+    def rehydrate_user_from_credential_token(
+        self, token: str, *, email_hint: str = ""
+    ) -> bool:
+        """Verify an HMAC-signed credential snapshot and restore a missing or placeholder user row."""
+        if not isinstance(token, str):
+            return False
+        clean = token.strip()
+        if not clean.startswith("clv_acct_1."):
+            return False
+        parts = clean.split(".")
+        if len(parts) != 3:
+            return False
+        payload_part, sig_hex = parts[1], parts[2]
+        if not payload_part or not sig_hex:
+            return False
+        expected_sig = hmac.new(
+            self._root_key,
+            f"clv_acct_1.{payload_part}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_sig, sig_hex):
+            return False
+        try:
+            padded = payload_part + "=" * (-len(payload_part) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except Exception:
+            return False
+        uid = str(claims.get("uid") or "").strip()
+        clean_email = str(claims.get("em") or "").strip().lower()
+        clean_username = str(claims.get("un") or "").strip()
+        clean_name = str(claims.get("fn") or clean_username or "Clarivio User").strip()
+        password_hash = str(claims.get("ph") or "").strip()
+        if (
+            not uid
+            or uid == "guest"
+            or not clean_email
+            or clean_email.endswith("@session.local")
+            or not clean_username
+            or ":" not in password_hash
+        ):
+            return False
+        if email_hint and clean_email != email_hint.strip().lower():
+            return False
+
+        now = _utc_now_iso()
+        created_at = str(claims.get("ca") or now)
+        updated_at = str(claims.get("ua") or now)
+        contact_number = str(claims.get("cn") or "")
+        profile_picture = str(claims.get("pp") or "")
+        preferred_language = str(claims.get("pl") or "English")
+        theme_preference = str(claims.get("tp") or "light")
+
+        with self._lock:
+            existing_by_id = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?", (uid,)
+            ).fetchone()
+            existing_by_email = self._conn.execute(
+                "SELECT * FROM users WHERE LOWER(email) = ? AND is_guest = 0",
+                (clean_email,),
+            ).fetchone()
+
+            if existing_by_id is None and existing_by_email is None:
+                dup_username = self._conn.execute(
+                    "SELECT user_id FROM users WHERE LOWER(username) = ?",
+                    (clean_username.lower(),),
+                ).fetchone()
+                if dup_username is not None:
+                    return False
+                self._conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, full_name, username, email, contact_number,
+                        profile_picture, preferred_language, theme_preference,
+                        password_hash, is_guest, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        uid,
+                        clean_name,
+                        clean_username,
+                        clean_email,
+                        contact_number,
+                        profile_picture,
+                        preferred_language,
+                        theme_preference,
+                        password_hash,
+                        created_at,
+                        updated_at,
+                    ),
+                )
+                self._conn.commit()
+                return True
+
+            target = existing_by_id or existing_by_email
+            if target is not None and str(target["user_id"]) == uid:
+                is_placeholder = (
+                    not str(target["password_hash"] or "").strip()
+                    or str(target["email"] or "").strip().lower().endswith("@session.local")
+                )
+                is_newer = updated_at > str(target["updated_at"] or "")
+                if is_placeholder or is_newer:
+                    self._conn.execute(
+                        """
+                        UPDATE users SET
+                            full_name = ?,
+                            username = ?,
+                            email = ?,
+                            contact_number = ?,
+                            profile_picture = CASE WHEN ? != '' THEN ? ELSE profile_picture END,
+                            preferred_language = ?,
+                            theme_preference = ?,
+                            password_hash = ?,
+                            is_guest = 0,
+                            updated_at = ?
+                        WHERE user_id = ?
+                        """,
+                        (
+                            clean_name,
+                            clean_username,
+                            clean_email,
+                            contact_number,
+                            profile_picture,
+                            profile_picture,
+                            preferred_language,
+                            theme_preference,
+                            password_hash,
+                            updated_at,
+                            uid,
+                        ),
+                    )
+                    self._conn.commit()
+                return True
+            return False
 
     def upsert_background_job(
         self, job_payload: dict[str, Any], *, user_id: str = ""

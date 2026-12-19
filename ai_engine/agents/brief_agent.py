@@ -25,13 +25,15 @@ Summarize strictly from the verified project analysis provided.
 Never invent budgets, deadlines, client confirmations, or requirements.
 
 Rules:
-1. executive_overview: 2-3 clear sentences covering what the client asked for, current
+1. project_title: A crisp 2-6 word domain-specific project title derived from what the client is building (e.g. "Artisan Bakery Ordering Website", "Clothing Store & Admin Portal"). Never use generic titles like "Client Website" or "Budget Expectation Project".
+2. executive_overview: 2-3 clear sentences covering what the client asked for, current
    readiness/clarity level, and main focus before starting work.
-2. recommended_next_steps: 3-5 concrete action bullets ordered by priority.
+3. recommended_next_steps: 3-5 concrete action bullets ordered by priority.
 Return valid JSON matching the schema."""
 
 
 class _LLMBriefDraft(BaseModel):
+    project_title: str = ""
     executive_overview: str = Field(..., description="2-3 factual sentences summarizing brief")
     recommended_next_steps: list[str] = Field(..., min_length=1)
 
@@ -81,6 +83,56 @@ def _build_brief_prompt(
         parts.append(f"Recent scope changes detected: {len(comparison.scope_changes)}")
     parts.append("Write executive_overview and recommended_next_steps.")
     return "\n".join(parts)
+
+
+_GENERIC_BRIEF_TITLES = {
+    "",
+    "untitled project",
+    "project brief",
+    "project overview",
+    "new project",
+    "client website",
+    "client website project",
+    "website project",
+    "custom digital product",
+    "budget expectation",
+    "budget expectation project",
+    "timeline requirement",
+    "timeline requirement project",
+}
+
+
+def _derive_brief_title(
+    draft_title: str,
+    extraction: RequirementExtractionResult,
+    design: DesignSuite,
+) -> str:
+    for candidate in (
+        draft_title.strip(),
+        (design.intelligence.website_type or "").strip(),
+    ):
+        cleaned = " ".join(candidate.split()).strip()[:70]
+        if cleaned and cleaned.lower() not in _GENERIC_BRIEF_TITLES:
+            return cleaned
+
+    functional = [
+        r.title.strip()
+        for r in extraction.requirements
+        if r.status == "confirmed"
+        and r.category in {"features", "pages", "integrations"}
+        and r.title.strip()
+        and r.title.strip().lower() not in _GENERIC_BRIEF_TITLES
+    ]
+    if functional:
+        base = functional[0][:45]
+        return base if base.lower().endswith(("website", "portal", "platform", "storefront", "app", "project")) else f"{base} Project"
+
+    summary = " ".join((extraction.summary or "").split()).strip()
+    if summary:
+        words = [w.strip(".,;:!?\"'") for w in summary.split() if len(w.strip(".,;:!?\"'")) > 1]
+        if words:
+            return " ".join(words[:5]).title()[:70]
+    return "Project Brief"
 
 
 class BriefAgent:
@@ -162,6 +214,11 @@ class BriefAgent:
         ] or ["Review missing project details with the client."]
 
         overview = draft.executive_overview.strip() or extraction.summary
+        resolved_title = _derive_brief_title(
+            getattr(draft, "project_title", "") or "",
+            extraction,
+            design,
+        )
         project_type_goal = (
             f"{design.intelligence.website_type}: {design.intelligence.primary_purpose}"
         )
@@ -185,6 +242,7 @@ class BriefAgent:
         return ProjectBriefReport(
             project_id=project_id,
             report_version=report_version,
+            project_title=resolved_title,
             executive_overview=overview,
             project_type_and_goal=project_type_goal,
             confirmed_scope_highlights=confirmed_highlights,
